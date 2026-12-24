@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "signal_common.hpp"
 
 #include <array>
 #include <cmath>
@@ -11,11 +12,11 @@ namespace {
 constexpr float kPulseSpeed = 100.0f;
 constexpr float kBodyAlongBaseline = 55.0f;
 constexpr float kMouthAlongBaseline = 120.0f;
-constexpr float kCandidateToleranceSeconds = 0.48f;
-constexpr Vec3 kBeyondBodyPosition{-14.0f, 8.0f, -48.0f};
+constexpr float kCandidateResidualToleranceSeconds = 0.01f;
 
 struct ExploreState {
     float clock{};
+    bool firstUpdate{true};
     bool bodyIdentified{};
     bool qingheMeasured{};
     bool gravelMeasured{};
@@ -28,11 +29,13 @@ struct ExploreState {
     std::array<char, 16> qingheReturn{};
     std::array<char, 16> gravelReturn{};
     std::array<char, 16> liveReturn{};
-    std::array<HudRow, 4> rows{{
+    std::array<char, 16> candidateResidual{};
+    std::array<HudRow, 5> rows{{
         {"冰镜码", "未识别"},
         {"青穗", "未测"},
         {"砾港", "未测"},
         {"即时回时", "—"},
+        {"候选差", "—"},
     }};
 };
 
@@ -119,32 +122,6 @@ std::string_view candidateName(int hypothesis) {
     }
 }
 
-void arriveBeyond(WorldState& world, SceneEntity* landmark) {
-    world.beyond = true;
-    for (auto& entity : world.entities) {
-        entity.visible = false;
-        entity.selectable = false;
-        entity.activity = 0.0f;
-        entity.velocity = {};
-    }
-    if (landmark) {
-        landmark->label = "冰镜星";
-        landmark->position = kBeyondBodyPosition;
-        landmark->radius = 14.0f;
-        landmark->visible = true;
-        landmark->selectable = true;
-        landmark->activity = 1.0f;
-        world.selectedTargetIndex = static_cast<int>(landmark - world.entities.data());
-    }
-    world.ship.position = {};
-    world.ship.velocity = {};
-    world.ship.yaw = 0.0f;
-    world.ship.pitch = 0.0f;
-    world.ship.roll = 0.0f;
-    world.ship.assist = false;
-    state.enteredBeyond = true;
-}
-
 void setHud(ModeContext& context, SceneEntity* body, SceneEntity* mouth,
             const Baseline& baseline) {
     auto& hud = context.hud;
@@ -152,12 +129,8 @@ void setHud(ModeContext& context, SceneEntity* body, SceneEntity* mouth,
     hud.rows = state.rows;
 
     if (state.enteredBeyond || context.world.beyond) {
-        hud.title = "视界之外";
-        hud.line1 = "越过镜门：冰镜星悬在陌生日蚀上方。";
-        hud.line2 = "航道已成；继续自由飞行与观测。";
-        hud.rows = {};
-        hud.progress = 1.0f;
-        hud.hints = {};
+        signal::placeBeyondLandmark(body);
+        signal::setBeyondHud(hud, Mode::Explore);
         return;
     }
 
@@ -200,7 +173,13 @@ void setHud(ModeContext& context, SceneEntity* body, SceneEntity* mouth,
         ? (bright ? "亮·01/2s" : "暗·01/2s") : "未识别"};
     state.rows[1] = {"青穗", state.qingheMeasured ? std::string_view(state.qingheReturn.data()) : "未测"};
     state.rows[2] = {"砾港", state.gravelMeasured ? std::string_view(state.gravelReturn.data()) : "未测"};
-    state.rows[3] = {state.candidateChosen ? "候选回时" : "镜体返时", state.liveReturn.data()};
+    state.rows[3] = {state.candidateChosen ? "舰→源" : "镜体返时", state.liveReturn.data()};
+    if (state.candidateChosen && mouth) {
+        formatReturn(state.candidateResidual, roundTrip(mouth->position, baseline.mouth));
+        state.rows[4] = {"候选差", state.candidateResidual.data()};
+    } else {
+        state.rows[4] = {"候选差", "—"};
+    }
     hud.rows = state.rows;
 
     if (state.noticeTime > 0.0f) {
@@ -224,7 +203,7 @@ void setHud(ModeContext& context, SceneEntity* body, SceneEntity* mouth,
     } else if (state.candidateChosen) {
         hud.title = candidateName(state.hypothesis);
         hud.line1 = "候选点已落在空间中；还不是已知航门。";
-        hud.line2 = "飞到候选回波；返时不归零就改预测。";
+        hud.line2 = "候选点≤24u按 X 核对；差为0才成镜门。";
         hud.progress = 0.68f;
         hud.hints = verifyHints;
         if (mouth) {
@@ -285,12 +264,25 @@ void updateExplore(ModeContext& context) {
     }
 
     const Baseline baseline = baselineFor(world);
+    const InputFrame& input = context.input;
     if (body) {
         body->label = "冰环镜体";
         body->position = baseline.body;
         body->radius = 10.0f;
         body->visible = true;
         body->selectable = true;
+    }
+    if (state.firstUpdate) {
+        state.firstUpdate = false;
+        const int index = world.selectedTargetIndex;
+        const bool targetChanged = input.wasPressed(Action::SelectPrevious) ||
+                                   input.wasPressed(Action::SelectNext) || input.mousePressed;
+        if (!targetChanged && body && index >= 0 &&
+            index < static_cast<int>(world.entities.size()) &&
+            world.entities[static_cast<std::size_t>(index)].id == kEntityQinghe) {
+            world.selectedTargetIndex =
+                static_cast<int>(body - world.entities.data());
+        }
     }
     if (mouth) {
         mouth->radius = 8.0f;
@@ -309,12 +301,11 @@ void updateExplore(ModeContext& context) {
 
     state.clock += context.dt;
     state.noticeTime = std::fmax(0.0f, state.noticeTime - context.dt);
-    const InputFrame& input = context.input;
     SceneEntity* selected = selectedEntity(world);
 
     if (input.wasPressed(Action::Scan) && selected) {
         if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
-            state.notice = "采样太远：X 需在24u内。";
+            state.notice = "G辅助接近至24u，再按X采样。";
             state.noticeTime = 3.0f;
         } else if (selected->id == kEntitySignal0) {
             if (!state.bodyIdentified) {
@@ -339,15 +330,21 @@ void updateExplore(ModeContext& context) {
                 state.notice = "砾港同源回时已记入谱。";
             }
             state.noticeTime = 3.0f;
+        } else if (selected->kind == EntityKind::Station) {
+            state.notice = "这处不在测距基线；用青穗与砾港采样。";
+            state.noticeTime = 3.0f;
+        } else if (selected->id == kEntitySignal0) {
+            state.notice = "冰镜体是脉冲源；用 X 识别它的周期。";
+            state.noticeTime = 3.0f;
         } else if (selected->id == kEntitySignal1 && state.candidateChosen) {
-            const float residual = roundTrip(world.ship.position, baseline.mouth);
-            if (residual <= kCandidateToleranceSeconds) {
+            const float residual = roundTrip(selected->position, baseline.mouth);
+            if (residual <= kCandidateResidualToleranceSeconds) {
                 state.candidateVerified = true;
                 selected->label = "银蓝镜门";
                 selected->activity = 1.0f;
-                state.notice = "回时归零：候选与回声源重合。";
+                state.notice = "候选与同源点重合；银蓝镜门稳定。";
             } else {
-                state.notice = "候选仍有残响；当前点不是回声源。";
+                state.notice = "候选差仍非零；当前预测不成立。";
             }
             state.noticeTime = 3.5f;
         }
@@ -378,16 +375,25 @@ void updateExplore(ModeContext& context) {
     }
 
     selected = selectedEntity(world);
-    if (input.wasPressed(Action::Interact) && selected && selected->id == kEntitySignal1) {
-        if (!state.candidateVerified) {
-            state.notice = "这是候选回波；X 核对后才会成为镜门。";
+    if (input.wasPressed(Action::Interact) && selected) {
+        if (selected->id == kEntitySignal1) {
+            if (!state.candidateVerified) {
+                state.notice = "这是候选回波；X 核对后才会成为镜门。";
+                state.noticeTime = 3.0f;
+            } else if (inRange(world, *selected, kDockingRangeUnits)) {
+                signal::arriveBeyond(world, body);
+                state.notice = "穿越完成";
+                state.noticeTime = 0.0f;
+                state.enteredBeyond = true;
+            } else {
+                state.notice = "G辅助接近至30u，再按 Enter 穿门。";
+                state.noticeTime = 3.0f;
+            }
+        } else if (selected->kind == EntityKind::Station) {
+            state.notice = "台站只接受 X 测量；Enter 留给稳定镜门。";
             state.noticeTime = 3.0f;
-        } else if (inRange(world, *selected, kDockingRangeUnits)) {
-            arriveBeyond(world, body);
-            state.notice = "穿越完成";
-            state.noticeTime = 0.0f;
-        } else {
-            state.notice = "镜门太远：Enter 需在30u内。";
+        } else if (selected->id == kEntitySignal0) {
+            state.notice = "冰镜体只发回声；按 X 识别，不需 Enter。";
             state.noticeTime = 3.0f;
         }
     }

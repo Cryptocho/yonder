@@ -68,9 +68,14 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
     InputFrame input{};
     HudFrame hud{};
     resetExplore();
+    world.selectedTargetIndex = 0;
     exploreStep(world, input, hud, 0.0f);
     expect(entities[4].visible && entities[4].selectable, "icy mirror is discoverable at launch");
+    expect(world.selectedTargetIndex == 4, "stock Qinghe target gives way to actionable icy mirror");
     expect(!entities[5].visible, "unproven mirror mouth remains hidden");
+    world.selectedTargetIndex = 1;
+    exploreStep(world, input, hud, 0.0f);
+    expect(world.selectedTargetIndex == 1, "later player target choice is never overridden");
 
     world.ship.position = entities[4].position;
     world.selectedTargetIndex = 4;
@@ -99,11 +104,13 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
     setPressed(input, Action::Option2);
     exploreStep(world, input, hud, 0.0f);
     expect(entities[5].visible && hud.title == "砾港侧", "wrong hypothesis creates a testable echo");
-    world.ship.position = entities[5].position;
+    world.ship.position = offset(entities[5].position, 23.0f, 0, 0);
+    world.ship.assist = true;
     world.selectedTargetIndex = 5;
     setPressed(input, Action::Scan);
     exploreStep(world, input, hud, 0.0f);
-    expect(entities[5].activity < 0.5f, "wrong echo does not become a portal");
+    expect(entities[5].activity < 0.5f && hud.rows[4].value != "0.0s",
+           "assist-range false hypothesis fails by candidate-to-source residual");
     setPressed(input, Action::Interact);
     exploreStep(world, input, hud, 0.0f);
     expect(!world.beyond, "unverified candidate cannot be crossed");
@@ -111,7 +118,7 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
     setPressed(input, Action::Option3);
     exploreStep(world, input, hud, 0.0f);
     expect(hud.title == "等距点", "a second hypothesis can be tried");
-    world.ship.position = entities[5].position;
+    world.ship.position = offset(entities[5].position, 23.0f, 0, 0);
     world.selectedTargetIndex = 5;
     setPressed(input, Action::Scan);
     exploreStep(world, input, hud, 0.0f);
@@ -119,11 +126,13 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
 
     setPressed(input, Action::Option1);
     exploreStep(world, input, hud, 0.0f);
-    world.ship.position = offset(entities[5].position, 24.0f, 0, 0);
+    world.ship.position = offset(entities[5].position, 23.0f, 0, 0);
     world.selectedTargetIndex = 5;
     setPressed(input, Action::Scan);
     exploreStep(world, input, hud, 0.0f);
     expect(entities[5].label == "银蓝镜门", "zero residual verifies the Qinghe-side prediction");
+    expect(hud.rows[3].value == "0.5s" && hud.rows[4].value == "0.0s",
+           "ship is still 23u away while the candidate itself matches the source");
     expect(!world.beyond, "verification alone does not cross the route");
 
     world.ship.position = offset(entities[5].position, 30.01f, 0, 0);
@@ -155,10 +164,23 @@ void testAnomalyRecordsHorizonAndReversibleGeometry() {
     InputFrame input{};
     HudFrame hud{};
     resetAnomaly();
+    world.selectedTargetIndex = 0;
     anomalyStep(world, input, hud, 0.0f);
+    expect(world.selectedTargetIndex == 6, "stock Qinghe target is replaced by actionable near gate");
     expect(entities[6].visible && entities[7].visible, "two-bit far gate is inside signal horizon");
     expect(near(distance(entities[6].position, entities[7].position), 160.0f),
            "D=2 independent records map to 160u");
+    expect(entities[0].visible, "ordinary stations remain visible");
+    world.ship.position = entities[0].position;
+    world.selectedTargetIndex = 0;
+    setPressed(input, Action::Scan);
+    anomalyStep(world, input, hud, 0.0f);
+    expect(hud.line1 == "站点不属此对；只采两侧折界的回波。",
+           "unsupported station scan gets actionable feedback");
+    world.selectedTargetIndex = 7;
+    clearPressed(input);
+    anomalyStep(world, input, hud, 0.0f);
+    expect(world.selectedTargetIndex == 7, "player target remains untouched after first mode tick");
 
     world.ship.position = entities[6].position;
     world.selectedTargetIndex = 6;
@@ -179,6 +201,7 @@ void testAnomalyRecordsHorizonAndReversibleGeometry() {
     setPressed(input, Action::Scan);
     anomalyStep(world, input, hud, 0.0f);
     expect(hud.rows[4].value == "紫", "sampling far end carries its violet record");
+    expect(entities[7].label == "远侧私记·紫", "far-only violet is labeled private while known");
 
     world.ship.position = offset(entities[6].position, 24.01f, 0, 0);
     world.selectedTargetIndex = 6;
@@ -207,10 +230,13 @@ void testAnomalyRecordsHorizonAndReversibleGeometry() {
     setPressed(input, Action::Option3);
     anomalyStep(world, input, hud, 0.0f);
     expect(hud.rows[0].value == "1 bit", "copying the far-only violet record reduces D");
+    expect(entities[6].label == "近侧私记·琥珀" && entities[7].label == "远侧折界",
+           "shared violet is not mislabeled private at either end");
     setPressed(input, Action::Option2);
     anomalyStep(world, input, hud, 0.0f);
     expect(hud.rows[0].value == "0 bit" && entities[6].visible && !entities[7].visible,
            "equal records merge to one visible zero-distance gate");
+    expect(entities[6].label == "合并门·共持", "merged gate label does not claim a private violet");
     expect(near(distance(entities[6].position, entities[7].position), 0.0f),
            "zero information distance overlaps the hidden duplicate marker");
     expect(!world.beyond, "zero distance is not a crossing by itself");

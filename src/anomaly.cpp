@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "signal_common.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,11 +20,11 @@ constexpr float kPulsePeriod = 24.0f;
 constexpr float kPulseStart = 12.0f;
 constexpr float kPulseEnd = 16.0f;
 constexpr Vec3 kNearGatePosition{-16.0f, 6.0f, -89.0f};
-constexpr Vec3 kBeyondBodyPosition{-14.0f, 8.0f, -48.0f};
 
 struct AnomalyState {
     float clock{};
     float noticeTime{};
+    bool firstUpdate{true};
     bool nearAmber{true};
     bool nearViolet{};
     bool farKnown{};
@@ -116,32 +117,6 @@ std::string_view formatRecords(std::array<char, 40>& buffer, std::uint32_t mask)
     return buffer.data();
 }
 
-void arriveBeyond(WorldState& world, SceneEntity* landmark) {
-    world.beyond = true;
-    for (auto& entity : world.entities) {
-        entity.visible = false;
-        entity.selectable = false;
-        entity.activity = 0.0f;
-        entity.velocity = {};
-    }
-    if (landmark) {
-        landmark->label = "冰镜星";
-        landmark->position = kBeyondBodyPosition;
-        landmark->radius = 14.0f;
-        landmark->visible = true;
-        landmark->selectable = true;
-        landmark->activity = 1.0f;
-        world.selectedTargetIndex = static_cast<int>(landmark - world.entities.data());
-    }
-    world.ship.position = {};
-    world.ship.velocity = {};
-    world.ship.yaw = 0.0f;
-    world.ship.pitch = 0.0f;
-    world.ship.roll = 0.0f;
-    world.ship.assist = false;
-    state.enteredBeyond = true;
-}
-
 void setHud(ModeContext& context, int distance, bool pulseActive, SceneEntity* nearGate,
             SceneEntity* farGate, SceneEntity* beyondBody) {
     auto& hud = context.hud;
@@ -149,24 +124,13 @@ void setHud(ModeContext& context, int distance, bool pulseActive, SceneEntity* n
     hud.title = "记录与视界";
 
     if (state.enteredBeyond || context.world.beyond) {
-        hud.line1 = "越过折界：冰镜星悬在陌生日蚀上方。";
-        hud.line2 = "航路已成；继续自由飞行与观测。";
-        hud.rows = {};
-        hud.progress = 1.0f;
-        hud.hints = {};
-        if (beyondBody) {
-            beyondBody->label = "冰镜星";
-            beyondBody->position = kBeyondBodyPosition;
-            beyondBody->radius = 14.0f;
-            beyondBody->visible = true;
-            beyondBody->selectable = true;
-            beyondBody->activity = 1.0f;
-        }
+        signal::placeBeyondLandmark(beyondBody);
+        signal::setBeyondHud(hud, Mode::Anomaly);
         return;
     }
 
-    static constexpr std::array<std::string_view, 2> hints{
-        "X 采样 / Enter 穿行", "1赤 2琥珀 3紫"};
+    static constexpr std::array<std::string_view, 3> hints{
+        "G 辅助接近", "X 采样", "1赤 2琥珀 3紫"};
     hud.hints = hints;
 
     state.rows[0] = {"门距", distance > kSignalHorizonBits ? ">2 bit·失联" :
@@ -210,18 +174,30 @@ void setHud(ModeContext& context, int distance, bool pulseActive, SceneEntity* n
         hud.line1 = "两端记录已知；只有一端独有的位会拉开门距。";
         hud.line2 = "1/2/3近门24u内改写；Enter穿行需30u内。";
     } else {
-        hud.line1 = "近端档已读；远端回波在2bit视界内。";
-        hud.line2 = "X采样≤24u；门距归零后Enter≤30u穿行。";
+        hud.line1 = "选远侧折界；G辅助接近，X采样。";
+        hud.line2 = "X需≤24u；归零后Enter需≤30u。";
     }
 
+    const std::uint32_t nearRecords = kRed | (state.nearAmber ? kAmber : 0u) |
+                                      (state.nearViolet ? kViolet : 0u);
+    const std::uint32_t farRecords = kRed | kViolet | (pulseActive ? kBluePulse : 0u);
+    const std::uint32_t nearPrivate = nearRecords & ~farRecords;
+    const std::uint32_t farPrivate = farRecords & ~nearRecords;
     if (nearGate) {
-        nearGate->label = state.nearAmber || state.nearViolet ? "近侧折界·有私记" : "近侧折界";
+        nearGate->label = (nearPrivate & kAmber) != 0 ? "近侧私记·琥珀"
+            : distance == 0 ? "合并门·共持" : "近侧折界";
         nearGate->visible = true;
         nearGate->selectable = true;
         nearGate->activity = distance == 0 ? 1.0f : 0.35f + (pulseActive ? 0.2f : 0.0f);
     }
     if (farGate) {
-        farGate->label = "远侧折界";
+        farGate->label = state.farKnown && distance <= kSignalHorizonBits &&
+                         (farPrivate & kViolet) && (farPrivate & kBluePulse)
+            ? "远侧私记·紫蓝"
+            : state.farKnown && distance <= kSignalHorizonBits && (farPrivate & kViolet)
+                ? "远侧私记·紫"
+                : state.farKnown && distance <= kSignalHorizonBits && (farPrivate & kBluePulse)
+                    ? "远侧私记·蓝" : "远侧折界";
         farGate->visible = distance != 0 && distance <= kSignalHorizonBits;
         farGate->selectable = farGate->visible;
         farGate->activity = pulseActive ? 0.9f : 0.45f;
@@ -296,10 +272,21 @@ void updateAnomaly(ModeContext& context) {
     farGate->radius = 8.0f;
 
     const InputFrame& input = context.input;
+    if (state.firstUpdate) {
+        state.firstUpdate = false;
+        const int index = world.selectedTargetIndex;
+        const bool targetChanged = input.wasPressed(Action::SelectPrevious) ||
+                                   input.wasPressed(Action::SelectNext) || input.mousePressed;
+        if (!targetChanged && index >= 0 && index < static_cast<int>(world.entities.size()) &&
+            world.entities[static_cast<std::size_t>(index)].id == kEntityQinghe) {
+            world.selectedTargetIndex = static_cast<int>(nearGate - world.entities.data());
+            setNotice("近侧已选；Tab选远门，G辅助接近后X采样。", 4.0f);
+        }
+    }
     SceneEntity* selected = selectedEntity(world);
     if (input.wasPressed(Action::Scan) && selected) {
         if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
-            setNotice("采样太远：X 需在24u内。");
+            setNotice("G辅助接近到24u内，再按X采样。");
         } else if (selected->id == kEntityAnomalyGate1) {
             if (distance > kSignalHorizonBits) {
                 setNotice("远门越过视界；等回波重现再采样。");
@@ -311,22 +298,30 @@ void updateAnomaly(ModeContext& context) {
             }
         } else if (selected->id == kEntityAnomalyGate0) {
             setNotice("近端档已读取；对照远端独有位。", 3.0f);
+        } else if (selected->kind == EntityKind::Station) {
+            setNotice("站点不属此对；只采两侧折界的回波。");
         }
     }
 
     selected = selectedEntity(world);
+    const bool optionPressed = input.wasPressed(Action::Option1) ||
+                               input.wasPressed(Action::Option2) ||
+                               input.wasPressed(Action::Option3);
+    if (optionPressed && selected && selected->id != kEntityAnomalyGate0) {
+        setNotice("记录改写只作用于近侧折界；请切回近门。");
+    }
     if (selected && selected->id == kEntityAnomalyGate0) {
         const bool closeEnough = inRange(world, *nearGate, kTargetAcquireRangeUnits);
         if (input.wasPressed(Action::Option1)) {
             if (!closeEnough) {
-                setNotice("重放需在近门24u内。");
+                setNotice("近门24u内重放；G辅助接近。");
             } else {
                 setNotice("赤记本来两端共有；重复后距离不变。");
             }
         }
         if (input.wasPressed(Action::Option2)) {
             if (!closeEnough) {
-                setNotice("改写需在近门24u内。");
+                setNotice("近门24u内改写；G辅助接近。");
             } else {
                 state.nearAmber = !state.nearAmber;
                 setNotice(state.nearAmber
@@ -336,7 +331,7 @@ void updateAnomaly(ModeContext& context) {
         }
         if (input.wasPressed(Action::Option3)) {
             if (!closeEnough) {
-                setNotice("改写需在近门24u内。");
+                setNotice("近门24u内改写；G辅助接近。");
             } else if (!state.carriedViolet) {
                 setNotice("未载紫记；远端可达时先近距采样。");
             } else {
@@ -360,12 +355,16 @@ void updateAnomaly(ModeContext& context) {
     if (input.wasPressed(Action::Interact) && selected &&
         (selected->id == kEntityAnomalyGate0 || selected->id == kEntityAnomalyGate1)) {
         if (!inRange(world, *selected, kDockingRangeUnits)) {
-            setNotice("穿行需在门前30u内。");
+            setNotice("G辅助接近到30u内，再按 Enter 穿行。");
         } else if (distance != 0) {
             setNotice("门距尚未归零；通行还未成立。", 3.0f);
         } else {
-            arriveBeyond(world, beyondBody);
+            signal::arriveBeyond(world, beyondBody);
+            state.enteredBeyond = true;
         }
+    } else if (input.wasPressed(Action::Interact) && selected &&
+               selected->kind == EntityKind::Station) {
+        setNotice("Enter只穿越已归零的门；站点用X采样。");
     }
 
     setHud(context, distance, pulseActive, nearGate, farGate, beyondBody);
