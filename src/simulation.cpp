@@ -89,6 +89,7 @@ bool cycleTarget(WorldState& world, int direction) {
 void advanceFlight(WorldState& world, const InputFrame& input, float dt) {
     if (dt <= 0.0f) return;
     auto& ship = world.ship;
+    ship.driveLoad = ship.brakeLoad = 0;
 
     if (input.wasPressed(Action::ToggleAssist)) ship.assist = !ship.assist;
 
@@ -137,6 +138,12 @@ void advanceFlight(WorldState& world, const InputFrame& input, float dt) {
         const Vec3 desiredVelocity = mul(normalized(error), desiredSpeed);
         const Vec3 deltaVelocity = clampLength(sub(desiredVelocity, ship.velocity),
                                                kAssistAcceleration * dt);
+        // Ignore the small corrections as assist settles onto its stand-off point.
+        if (length(error) > 0.15f || length(ship.velocity) > 1.0f) {
+            const float load = length(deltaVelocity) / (kAssistAcceleration * dt);
+            if (dot(deltaVelocity, ship.velocity) < 0) ship.brakeLoad = load;
+            else ship.driveLoad = load;
+        }
         ship.velocity = add(ship.velocity, deltaVelocity);
 
         if (distance > 1.0e-5f) {
@@ -160,11 +167,15 @@ void advanceFlight(WorldState& world, const InputFrame& input, float dt) {
         acceleration = add(acceleration, mul(up,
             (float(input.isDown(Action::Rise)) - float(input.isDown(Action::Descend))) *
             kAcceleration * thrust));
+        ship.driveLoad = std::min(length(acceleration) / kAcceleration, 1.25f);
         ship.velocity = add(ship.velocity, mul(acceleration, dt));
         ship.velocity = mul(ship.velocity, std::exp(-0.08f * dt));
     }
 
-    if (input.isDown(Action::Brake)) ship.velocity = mul(ship.velocity, std::exp(-6.0f * dt));
+    if (input.isDown(Action::Brake)) {
+        ship.brakeLoad = std::max(ship.brakeLoad, std::min(length(ship.velocity) / 10.0f, 1.0f));
+        ship.velocity = mul(ship.velocity, std::exp(-6.0f * dt));
+    }
     ship.velocity = clampLength(ship.velocity, kMaxSpeed);
     ship.position = add(ship.position, mul(ship.velocity, dt));
     refreshTargetDistance(world);

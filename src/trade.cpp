@@ -350,8 +350,17 @@ void updateTrade(ModeContext& context) {
     if (gTrade.messageClock > 0.0f) gTrade.messageClock -= std::max(0.0f, context.dt);
 
     const DockInfo dock = inspectDock(world);
-    if (input.wasPressed(Action::Scan)) gTrade.selectedGood = (gTrade.selectedGood + 1) % GoodCount;
-    if (input.wasPressed(Action::Confirm)) cycleRefit(dock.dockedMarket);
+    auto& feedback = context.feedback;
+    feedback = {.docked = dock.dockedMarket};
+    if (input.wasPressed(Action::Scan)) {
+        gTrade.selectedGood = (gTrade.selectedGood + 1) % GoodCount;
+        feedback.action = Cue::Select;
+    }
+    if (input.wasPressed(Action::Confirm)) {
+        cycleRefit(dock.dockedMarket);
+        feedback.action = dock.dockedMarket >= 0 && !gTrade.engineRefit ? Cue::Select : Cue::Reject;
+    }
+    const int previousCredits = gTrade.credits;
     if (input.wasPressed(Action::Option1)) {
         if (dock.dockedMarket >= 0) buyAt(dock.dockedMarket);
         else setMessage("目标港未靠泊；飞近30单位内再交易。");
@@ -361,6 +370,9 @@ void updateTrade(ModeContext& context) {
         else setMessage("目标港未靠泊；飞近30单位内再交易。");
     }
     if (input.wasPressed(Action::Option3)) buyRefit(dock.dockedMarket, world.ship);
+    if (input.wasPressed(Action::Option1) || input.wasPressed(Action::Option2) ||
+        input.wasPressed(Action::Option3))
+        feedback.action = previousCredits != gTrade.credits ? Cue::Accept : Cue::Reject;
 
     world.ship.hullScale = gTrade.bay == BayType::General ? 1.10f :
                            gTrade.bay == BayType::Cold ? 1.07f : 1.0f;
@@ -379,8 +391,8 @@ void updateTrade(ModeContext& context) {
     const bool docked = dock.dockedMarket >= 0;
     gTrade.line1 = std::string(docked ? "已靠泊 " : "目标未靠泊 ") + std::string(focusName) +
                    " | 货类" + std::string(kGoodNames[gTrade.selectedGood]);
-    if (gTrade.complete) gTrade.line2 = "航约完成：现金与实利分列，仍可继续经营。";
-    else if (gTrade.messageClock > 0.0f && !gTrade.message.empty()) gTrade.line2 = gTrade.message;
+    if (gTrade.messageClock > 0.0f && !gTrade.message.empty()) gTrade.line2 = gTrade.message;
+    else if (gTrade.complete) gTrade.line2 = "航约完成：现金与实利分列，仍可继续经营。";
     else if (gTrade.bay == BayType::Cold) gTrade.line2 = "四港列示买/卖/库存；冷藏粮卖价另加1。";
     else gTrade.line2 = "四港列示选中货类买/卖/库存；同港往返会亏。";
     buildRows(world, dock);

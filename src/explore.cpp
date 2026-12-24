@@ -17,10 +17,12 @@ constexpr float kCandidateResidualToleranceSeconds = 0.01f;
 struct ExploreState {
     float clock{};
     bool firstUpdate{true};
+    bool bright{};
     bool bodyIdentified{};
     bool qingheMeasured{};
     bool gravelMeasured{};
     bool candidateChosen{};
+    bool candidateScanned{};
     bool candidateVerified{};
     int hypothesis{};
     bool enteredBeyond{};
@@ -163,18 +165,14 @@ void setHud(ModeContext& context, SceneEntity* body, SceneEntity* mouth,
         hud.hints = enterHints;
     }
 
-    const bool bright = std::fmod(state.clock, 2.0f) < 1.0f;
-    if (body) {
-        body->activity = bright ? 1.0f : 0.05f;
-    }
     const Vec3 source = state.candidateChosen ? baseline.mouth : baseline.body;
     formatReturn(state.liveReturn, roundTrip(context.world.ship.position, source));
     state.rows[0] = {"冰镜码", state.bodyIdentified
-        ? (bright ? "亮·01/2s" : "暗·01/2s") : "未识别"};
+        ? (state.bright ? "亮·01/2s" : "暗·01/2s") : "未识别"};
     state.rows[1] = {"青穗", state.qingheMeasured ? std::string_view(state.qingheReturn.data()) : "未测"};
     state.rows[2] = {"砾港", state.gravelMeasured ? std::string_view(state.gravelReturn.data()) : "未测"};
     state.rows[3] = {state.candidateChosen ? "舰→源" : "镜体返时", state.liveReturn.data()};
-    if (state.candidateChosen && mouth) {
+    if (state.candidateChosen && state.candidateScanned && mouth) {
         formatReturn(state.candidateResidual, roundTrip(mouth->position, baseline.mouth));
         state.rows[4] = {"候选差", state.candidateResidual.data()};
     } else {
@@ -255,6 +253,8 @@ void resetExplore() {
 }
 
 void updateExplore(ModeContext& context) {
+    auto& feedback = context.feedback;
+    feedback = {};
     auto& world = context.world;
     SceneEntity* body = findEntity(world, kEntitySignal0);
     SceneEntity* mouth = findEntity(world, kEntitySignal1);
@@ -302,12 +302,24 @@ void updateExplore(ModeContext& context) {
     state.clock += context.dt;
     state.noticeTime = std::fmax(0.0f, state.noticeTime - context.dt);
     SceneEntity* selected = selectedEntity(world);
+    const bool bright = std::fmod(state.clock, 2.0f) < 1.0f;
+    if (body) {
+        body->activity = bright ? 1.0f : 0.05f;
+        if (bright != state.bright && !state.candidateChosen &&
+            (selected == body || (!state.bodyIdentified && inRange(world, *body, 80)))) {
+            feedback.event = Cue::Pulse;
+            feedback.dimPulse = !bright;
+        }
+    }
+    state.bright = bright;
 
     if (input.wasPressed(Action::Scan) && selected) {
+        feedback.action = Cue::Reject;
         if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
             state.notice = "G辅助接近至24u，再按X采样。";
             state.noticeTime = 3.0f;
         } else if (selected->id == kEntitySignal0) {
+            feedback.action = Cue::Record;
             if (!state.bodyIdentified) {
                 state.bodyIdentified = true;
                 state.notice = "识别完成：01 周期码每2.0s重复。";
@@ -319,11 +331,13 @@ void updateExplore(ModeContext& context) {
             if (!state.bodyIdentified) {
                 state.notice = "先识别冰镜体；否则无法确认同源脉冲。";
             } else if (selected->id == kEntityQinghe) {
+                feedback.action = Cue::Record;
                 state.qingheMeasured = true;
                 formatReturn(state.qingheReturn,
                              roundTrip(selected->position, baseline.mouth));
                 state.notice = "青穗同源回时已记入谱。";
             } else {
+                feedback.action = Cue::Record;
                 state.gravelMeasured = true;
                 formatReturn(state.gravelReturn,
                              roundTrip(selected->position, baseline.mouth));
@@ -338,7 +352,10 @@ void updateExplore(ModeContext& context) {
             state.noticeTime = 3.0f;
         } else if (selected->id == kEntitySignal1 && state.candidateChosen) {
             const float residual = roundTrip(selected->position, baseline.mouth);
+            state.candidateScanned = true;
+            formatReturn(state.candidateResidual, residual);
             if (residual <= kCandidateResidualToleranceSeconds) {
+                feedback.action = Cue::Zero;
                 state.candidateVerified = true;
                 selected->label = "银蓝镜门";
                 selected->activity = 1.0f;
@@ -357,9 +374,15 @@ void updateExplore(ModeContext& context) {
     if (input.wasPressed(Action::Option3)) requestedHypothesis = 3;
     if (requestedHypothesis != 0) {
         if (!state.bodyIdentified || !state.qingheMeasured || !state.gravelMeasured) {
+            feedback.action = Cue::Reject;
             state.notice = "先留两处同源回时，再提出位置预测。";
             state.noticeTime = 3.0f;
         } else if (!state.candidateVerified) {
+            feedback.action = Cue::Select;
+            if (state.candidateChosen && state.hypothesis != requestedHypothesis) {
+                state.candidateScanned = false;
+                state.candidateResidual.fill('\0');
+            }
             state.hypothesis = requestedHypothesis;
             state.candidateChosen = true;
             if (mouth) {
@@ -376,12 +399,14 @@ void updateExplore(ModeContext& context) {
 
     selected = selectedEntity(world);
     if (input.wasPressed(Action::Interact) && selected) {
+        feedback.action = Cue::Reject;
         if (selected->id == kEntitySignal1) {
             if (!state.candidateVerified) {
                 state.notice = "这是候选回波；X 核对后才会成为镜门。";
                 state.noticeTime = 3.0f;
             } else if (inRange(world, *selected, kDockingRangeUnits)) {
                 signal::arriveBeyond(world, body);
+                feedback.action = Cue::Cross;
                 state.notice = "穿越完成";
                 state.noticeTime = 0.0f;
                 state.enteredBeyond = true;
@@ -398,6 +423,11 @@ void updateExplore(ModeContext& context) {
         }
     }
 
+    if (state.candidateChosen && mouth) {
+        const float range = length(subtract(mouth->position, world.ship.position));
+        feedback.field = std::fmax(0.0f, 1.0f - range / 150.0f) *
+                         (state.candidateVerified ? 1.0f : 0.45f);
+    }
     setHud(context, body, mouth, baseline);
 }
 

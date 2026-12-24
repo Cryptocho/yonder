@@ -104,12 +104,13 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
     setPressed(input, Action::Option2);
     exploreStep(world, input, hud, 0.0f);
     expect(entities[5].visible && hud.title == "砾港侧", "wrong hypothesis creates a testable echo");
+    expect(hud.rows[4].value == "—", "a prediction does not reveal its candidate difference before a local scan");
     world.ship.position = offset(entities[5].position, 23.0f, 0, 0);
     world.ship.assist = true;
     world.selectedTargetIndex = 5;
     setPressed(input, Action::Scan);
     exploreStep(world, input, hud, 0.0f);
-    expect(entities[5].activity < 0.5f && hud.rows[4].value != "0.0s",
+    expect(entities[5].activity < 0.5f && hud.rows[4].value != "—" && hud.rows[4].value != "0.0s",
            "assist-range false hypothesis fails by candidate-to-source residual");
     setPressed(input, Action::Interact);
     exploreStep(world, input, hud, 0.0f);
@@ -117,7 +118,8 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
 
     setPressed(input, Action::Option3);
     exploreStep(world, input, hud, 0.0f);
-    expect(hud.title == "等距点", "a second hypothesis can be tried");
+    expect(hud.title == "等距点" && hud.rows[4].value == "—",
+           "switching hypotheses invalidates the prior candidate scan");
     world.ship.position = offset(entities[5].position, 23.0f, 0, 0);
     world.selectedTargetIndex = 5;
     setPressed(input, Action::Scan);
@@ -126,6 +128,7 @@ void testExploreUsesMeasuredEchoesAndRejectsWrongHypotheses() {
 
     setPressed(input, Action::Option1);
     exploreStep(world, input, hud, 0.0f);
+    expect(hud.rows[4].value == "—", "a new hypothesis stays unmeasured until scanned locally");
     world.ship.position = offset(entities[5].position, 23.0f, 0, 0);
     world.selectedTargetIndex = 5;
     setPressed(input, Action::Scan);

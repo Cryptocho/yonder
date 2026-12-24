@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "sound.hpp"
 
 #include <wyrm/core/input.hpp>
 #include <wyrm/platform/desktop.hpp>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -180,25 +182,39 @@ void beginMode(Mode selected, WorldState& world, yonder::Orbit& orbit,
 }
 
 [[nodiscard]] bool selectTargetAt(WorldState& world, float x, float y) {
-    int bestIndex = -1;
-    float bestDistanceSquared = std::numeric_limits<float>::infinity();
-    for (std::size_t i = 0; i < world.entities.size(); ++i) {
-        const auto& entity = world.entities[i];
-        if (!entity.visible || !entity.selectable) continue;
-        const auto projected = yonder::projectToScreen(entity.position, world.camera);
-        if (!projected.visible) continue;
-        const float radiusPixels = std::clamp(
-            entity.radius * yonder::kCanvasHeight /
-                (2.0f * projected.depth * std::tan(world.camera.verticalFovRadians * 0.5f)) + 12.0f,
-            20.0f, 58.0f);
-        const float dx = projected.x - x;
-        const float dy = projected.y - y;
-        const float distanceSquared = dx * dx + dy * dy;
-        if (distanceSquared <= radiusPixels * radiusPixels && distanceSquared < bestDistanceSquared) {
-            bestIndex = static_cast<int>(i);
-            bestDistanceSquared = distanceSquared;
+    const auto hitNearest = [&](auto radiusFor, bool preferNear) {
+        int bestIndex = -1;
+        float bestDistanceSquared = std::numeric_limits<float>::infinity();
+        float bestDepth = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0; i < world.entities.size(); ++i) {
+            const auto& entity = world.entities[i];
+            if (!entity.visible || !entity.selectable) continue;
+            const auto projected = yonder::projectToScreen(entity.position, world.camera);
+            if (!projected.visible) continue;
+            const float radiusPixels = radiusFor(entity, projected.depth);
+            const float dx = projected.x - x;
+            const float dy = projected.y - y;
+            const float distanceSquared = dx * dx + dy * dy;
+            const bool nearer = projected.depth < bestDepth ||
+                                (projected.depth == bestDepth && distanceSquared < bestDistanceSquared);
+            const bool closer = distanceSquared < bestDistanceSquared;
+            if (distanceSquared <= radiusPixels * radiusPixels &&
+                (preferNear ? nearer : closer)) {
+                bestIndex = static_cast<int>(i);
+                bestDistanceSquared = distanceSquared;
+                bestDepth = projected.depth;
+            }
         }
-    }
+        return bestIndex;
+    };
+    // Small, nearer contact markers stay clickable inside a large lock ring.
+    const int markerIndex = hitNearest([](const auto&, float) { return 20.0f; }, true);
+    const int bestIndex = markerIndex >= 0 ? markerIndex : hitNearest([&](const auto& entity, float depth) {
+        const float span = entity.id == yonder::kEntityEmber ? 1.55f : 1.16f;
+        const float focal = yonder::kCanvasHeight * 0.5f /
+                            std::tan(world.camera.verticalFovRadians * 0.5f);
+        return std::clamp(span * entity.radius * focal / depth + 8.0f, 18.0f, 272.0f);
+    }, false);
     if (bestIndex < 0) return false;
     world.selectedTargetIndex = bestIndex;
     yonder::refreshTargetDistance(world);
@@ -207,7 +223,7 @@ void beginMode(Mode selected, WorldState& world, yonder::Orbit& orbit,
 
 void advanceGameStep(Mode& mode, int& menuChoice, WorldState& world, yonder::Orbit& orbit,
                      yonder::HudFrame& hud, bool& controlsVisible, InputFrame input,
-                     int clickMenuChoice, float dt, bool& quit) {
+                     int clickMenuChoice, float dt, bool& quit, yonder::Soundscape* sound) {
     yonder::advanceWorld(world, dt);
     if (mode == Mode::Menu) {
         if (input.wasPressed(Action::Back)) {
@@ -267,6 +283,7 @@ void advanceGameStep(Mode& mode, int& menuChoice, WorldState& world, yonder::Orb
     hud.showControls = controlsVisible;
     world.camera = yonder::flightCamera(world.ship);
     yonder::refreshTargetDistance(world);
+    if (sound) sound->flight(context);
 }
 
 void renderFrame(Desktop& desktop, SpriteBatch& sprites, Font& font, yonder::Orbit& orbit,
@@ -337,8 +354,22 @@ int main(int argc, char** argv) {
         float queuedMouseY = 0.0f;
         int queuedMenuChoice = kNoMenuClick;
         bool quit = false;
+        bool muted = false;
+        std::optional<wyrm::audio::AudioDevice> device;
+        std::optional<yonder::Soundscape> sound;
+        try {
+            device.emplace();
+            if (device->isUsingDevice())
+                sound.emplace(*device, std::filesystem::path(YONDER_ASSET_DIR) / "audio");
+        } catch (const std::exception& error) {
+            std::cerr << "音效不可用：" << error.what() << '\n';
+        }
 
         while (!quit && desktop.nextFrame(input)) {
+            if (sound && input.keyPressed(Key::M)) {
+                muted = !muted;
+                sound->setMuted(muted);
+            }
             const auto framebuffer = desktop.window().framebufferExtent();
             const auto sampledInput = translateInput(input, mode, framebuffer);
             for (std::size_t i = 0; i < yonder::kActionCount; ++i)
@@ -379,7 +410,12 @@ int main(int argc, char** argv) {
 
                 const Mode modeBeforeStep = mode;
                 advanceGameStep(mode, menuChoice, world, orbit, hud, controlsVisible,
-                                stepInput, clickMenuChoice, kStep, quit);
+                                stepInput, clickMenuChoice, kStep, quit, sound ? &*sound : nullptr);
+                if (sound) {
+                    if (modeBeforeStep != mode || (mode != Mode::Menu && stepInput.wasPressed(Action::Restart)))
+                        sound->transition(mode, menuChoice);
+                    else if (mode == Mode::Menu) sound->menu(menuChoice, kStep);
+                }
                 accumulator -= kStep;
                 if (modeBeforeStep != mode) {
                     queuedPressed.fill(false);
@@ -395,9 +431,12 @@ int main(int argc, char** argv) {
 
             if (mode != Mode::Menu) hud.showControls = controlsVisible;
             else hud.mode = Mode::Menu;
+            hud.muted = muted;
+            hud.audioUnavailable = !sound;
             renderFrame(desktop, sprites, font, orbit, world, mode, hud, menuChoice);
             desktop.present();
         }
+        if (sound) sound->setMuted(true);
         desktop.drain();
         return 0;
     } catch (const std::exception& error) {

@@ -104,6 +104,8 @@ struct FlightState {
     float hullScale{1.0f};
     float thrustMultiplier{1.0f};
     bool assist{};
+    float driveLoad{};
+    float brakeLoad{};
 };
 
 enum class EntityKind : std::uint8_t { Planet, Moon, Station, Signal, Anomaly, Other };
@@ -193,6 +195,21 @@ struct HudFrame {
     std::span<const std::string_view> hints{}; // Optional compact action hints.
     float progress{-1.0f}; // Negative hides the progress bar.
     bool showControls{};
+    bool muted{};
+    bool audioUnavailable{};
+};
+
+enum class Cue { None, Select, Enter, Lock, Dock, Accept, Reject, Cargo, Pulse,
+                 Record, Loss, Return, Zero, Cross, Impulse, Release };
+
+// One fixed step. Player actions and independent world events can coincide.
+struct Feedback {
+    Cue action{};
+    Cue event{};
+    int docked{-1};
+    float field{};
+    bool dimPulse{};
+    bool autonomous{};
 };
 
 struct ModeContext {
@@ -200,6 +217,7 @@ struct ModeContext {
     const InputFrame& input;
     WorldState& world;
     HudFrame& hud;
+    Feedback feedback{};
 };
 
 // Each mode owns its private rules/state in its source file. resetX() is called

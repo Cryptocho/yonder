@@ -181,6 +181,50 @@ void undockedAndFullCargoInputsCannotConsumeMoreCredits() {
     assert(rowValue(hud, "财务") == cashAtCapacity);
 }
 
+void recentTradeFeedbackRemainsVisibleAfterCompletion() {
+    auto entities = markets();
+    WorldState world;
+    world.entities = entities;
+    world.ship.position = entities[0].position;
+    world.selectedTargetIndex = 0;
+    InputFrame input;
+    HudFrame hud;
+    ModeContext context{0.0f, input, world, hud};
+
+    yonder::resetTrade();
+    context.dt = 300.0f;
+    yonder::updateTrade(context);
+    for (int trip = 0; trip < 15; ++trip) {
+        world.ship.position = entities[0].position;
+        world.selectedTargetIndex = 0;
+        press(context, input, Action::Option1, 27.0f);
+        world.ship.position = entities[3].position;
+        world.selectedTargetIndex = 3;
+        press(context, input, Action::Option2, 27.0f);
+        if (trip == 3) {
+            world.ship.position = entities[0].position;
+            world.selectedTargetIndex = 0;
+            press(context, input, Action::Option3);
+        }
+    }
+
+    assert(realizedProfit(hud) >= 600 && hud.progress == 1.0f);
+    world.ship.position = entities[3].position;
+    world.selectedTargetIndex = 3;
+    press(context, input, Action::Option2);
+    assert(hud.line2.starts_with("没有") &&
+           "post-completion sale errors take precedence over the success reminder");
+
+    world.ship.position = entities[0].position;
+    world.selectedTargetIndex = 0;
+    press(context, input, Action::Option1);
+    world.ship.position = entities[3].position;
+    world.selectedTargetIndex = 3;
+    press(context, input, Action::Option2);
+    assert(hud.line2.starts_with("售出") &&
+           "post-completion sales show their temporary transaction result");
+}
+
 } // namespace
 
 int main() {
@@ -189,4 +233,5 @@ int main() {
     coldBayIsSelectableAndPricedBeforePurchase();
     coldBayExtraFoodSlotsStillCannotArbitrageTheSamePort();
     undockedAndFullCargoInputsCannotConsumeMoreCredits();
+    recentTradeFeedbackRemainsVisibleAfterCompletion();
 }

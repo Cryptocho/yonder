@@ -30,6 +30,7 @@ struct AnomalyState {
     bool farKnown{};
     bool carriedViolet{};
     bool pulseWasActive{};
+    int previousDistance{2};
     bool enteredBeyond{};
     std::uint32_t lastFarRecords{kRed | kViolet};
     std::string_view notice{};
@@ -215,6 +216,8 @@ void resetAnomaly() {
 }
 
 void updateAnomaly(ModeContext& context) {
+    auto& feedback = context.feedback;
+    feedback = {};
     auto& world = context.world;
     SceneEntity* nearGate = findEntity(world, kEntityAnomalyGate0);
     SceneEntity* farGate = findEntity(world, kEntityAnomalyGate1);
@@ -284,6 +287,8 @@ void updateAnomaly(ModeContext& context) {
         }
     }
     SceneEntity* selected = selectedEntity(world);
+    if (input.wasPressed(Action::Scan) || input.wasPressed(Action::Interact))
+        feedback.action = Cue::Reject;
     if (input.wasPressed(Action::Scan) && selected) {
         if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
             setNotice("G辅助接近到24u内，再按X采样。");
@@ -292,11 +297,13 @@ void updateAnomaly(ModeContext& context) {
                 setNotice("远门越过视界；等回波重现再采样。");
             } else {
                 state.farKnown = true;
+                feedback.action = Cue::Record;
                 state.carriedViolet = true;
                 state.lastFarRecords = farRecords;
                 setNotice("远端记录已采；紫记可由舰载带回。", 3.5f);
             }
         } else if (selected->id == kEntityAnomalyGate0) {
+            feedback.action = Cue::Record;
             setNotice("近端档已读取；对照远端独有位。", 3.0f);
         } else if (selected->kind == EntityKind::Station) {
             setNotice("站点不属此对；只采两侧折界的回波。");
@@ -307,6 +314,7 @@ void updateAnomaly(ModeContext& context) {
     const bool optionPressed = input.wasPressed(Action::Option1) ||
                                input.wasPressed(Action::Option2) ||
                                input.wasPressed(Action::Option3);
+    if (optionPressed) feedback.action = Cue::Reject;
     if (optionPressed && selected && selected->id != kEntityAnomalyGate0) {
         setNotice("记录改写只作用于近侧折界；请切回近门。");
     }
@@ -316,6 +324,7 @@ void updateAnomaly(ModeContext& context) {
             if (!closeEnough) {
                 setNotice("近门24u内重放；G辅助接近。");
             } else {
+                feedback.action = Cue::Record;
                 setNotice("赤记本来两端共有；重复后距离不变。");
             }
         }
@@ -324,6 +333,7 @@ void updateAnomaly(ModeContext& context) {
                 setNotice("近门24u内改写；G辅助接近。");
             } else {
                 state.nearAmber = !state.nearAmber;
+                feedback.action = Cue::Record;
                 setNotice(state.nearAmber
                     ? "琥珀只在近端持有；写回后门距增加1bit。"
                     : "琥珀只在近端持有；擦除后门距减少1bit。");
@@ -336,6 +346,7 @@ void updateAnomaly(ModeContext& context) {
                 setNotice("未载紫记；远端可达时先近距采样。");
             } else {
                 state.nearViolet = !state.nearViolet;
+                feedback.action = Cue::Record;
                 setNotice(state.nearViolet
                     ? "紫记已重放到近端；它不再是单端私记。"
                     : "紫记从近端撤回；它重新成为远端私记。");
@@ -347,6 +358,15 @@ void updateAnomaly(ModeContext& context) {
                   (state.nearViolet ? kViolet : 0u);
     farRecords = kRed | kViolet | (pulseActive ? kBluePulse : 0u);
     distance = recordDistance(nearRecords, farRecords);
+    if (distance != state.previousDistance) {
+        if (distance == 0) feedback.event = Cue::Zero;
+        else if (distance > kSignalHorizonBits) feedback.event = Cue::Loss;
+        else if (state.previousDistance > kSignalHorizonBits) feedback.event = Cue::Return;
+        else if (pulseChanged) feedback.event = Cue::Pulse;
+    }
+    state.previousDistance = distance;
+    if (distance <= kSignalHorizonBits)
+        feedback.field = distance == 0 ? 1.0f : distance == 1 ? 0.55f : 0.28f;
     farGate->position = add(nearGate->position, {0.0f, 0.0f, -distance * kUnitsPerBit});
     farGate->visible = distance != 0 && distance <= kSignalHorizonBits;
     farGate->selectable = farGate->visible;
@@ -360,6 +380,7 @@ void updateAnomaly(ModeContext& context) {
             setNotice("门距尚未归零；通行还未成立。", 3.0f);
         } else {
             signal::arriveBeyond(world, beyondBody);
+            feedback.action = Cue::Cross;
             state.enteredBeyond = true;
         }
     } else if (input.wasPressed(Action::Interact) && selected &&

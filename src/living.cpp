@@ -66,7 +66,6 @@ struct LivingState {
     std::array<std::string, 8> rowValues{};
     std::string line1;
     std::string line2;
-    std::string comparison;
     int pendingEndpoint{-1};
     int selectedPolicy{};
     int timeScaleIndex{};
@@ -74,7 +73,7 @@ struct LivingState {
     float simulationSeconds{};
     float comparisonSeconds{120.0f};
     float observationGoalSeconds{180.0f};
-    bool comparisonReady{};
+    bool comparisonCaptured{};
     bool complete{};
 };
 
@@ -212,7 +211,7 @@ void configureStations(WorldState& world) {
     return sent;
 }
 
-void autonomousTrade(Simulation& simulation, bool writeHistory) {
+bool autonomousTrade(Simulation& simulation, bool writeHistory) {
     int source = 0;
     int destination = 1;
     float highestFood = -1.0f;
@@ -235,6 +234,7 @@ void autonomousTrade(Simulation& simulation, bool writeHistory) {
         record("自治 " + std::string(civName(source)) + "→" + std::string(civName(destination)) +
                " 粮+" + std::to_string(static_cast<int>(sent)));
     }
+    return sent > 0.0f;
 }
 
 void migratePopulation(Simulation& simulation, const WorldState& world, bool writeHistory) {
@@ -283,7 +283,8 @@ void advanceResearch(Simulation& simulation, bool writeHistory) {
     }
 }
 
-void stepSimulation(Simulation& simulation, const WorldState& world, bool writeHistory) {
+bool stepSimulation(Simulation& simulation, const WorldState& world, bool writeHistory) {
+    bool shipped = false;
     ++simulation.seconds;
     for (auto& civ : simulation.civilizations) {
         civ.food = clampStock(civ.food + civ.foodProduction - civ.foodNeed);
@@ -292,7 +293,7 @@ void stepSimulation(Simulation& simulation, const WorldState& world, bool writeH
     }
     if (++simulation.autonomousClock >= 18) {
         simulation.autonomousClock = 0;
-        autonomousTrade(simulation, writeHistory);
+        shipped = autonomousTrade(simulation, writeHistory);
     }
     if (++simulation.migrationClock >= 24) {
         simulation.migrationClock = 0;
@@ -302,6 +303,7 @@ void stepSimulation(Simulation& simulation, const WorldState& world, bool writeH
         simulation.researchClock = 0;
         advanceResearch(simulation, writeHistory);
     }
+    return shipped;
 }
 
 void openOrReplaceRoute(int endpoint) {
@@ -323,8 +325,6 @@ void openOrReplaceRoute(int endpoint) {
     const bool replacing = gLiving.route.active;
     gLiving.route = {true, source, destination, policy, 0, 0.0f, false};
     gLiving.pendingEndpoint = -1;
-    gLiving.comparisonReady = false;
-    gLiving.comparison.clear();
     record(std::string(replacing ? "改线 " : "新线 ") + std::string(civName(source)) + "→" +
            std::string(civName(destination)) + " " + std::string(policyName(policy)) + "路已开");
 }
@@ -501,14 +501,22 @@ void updateLiving(ModeContext& context) {
     world.ship.thrustMultiplier = 1.0f;
     const auto stations = stationEntities(world);
     const int docked = nearestDock(world, stations);
+    auto& feedback = context.feedback;
+    feedback = {.docked = docked};
+    const int previousPolicy = gLiving.selectedPolicy;
     if (input.wasPressed(Action::Option1)) gLiving.selectedPolicy = 0;
     if (input.wasPressed(Action::Option2)) gLiving.selectedPolicy = 1;
     if (input.wasPressed(Action::Option3)) gLiving.selectedPolicy = 2;
     if (input.wasPressed(Action::Scan)) gLiving.timeScaleIndex = (gLiving.timeScaleIndex + 1) % 3;
+    if (input.wasPressed(Action::Scan) || previousPolicy != gLiving.selectedPolicy)
+        feedback.action = Cue::Select;
     if (input.wasPressed(Action::Interact)) {
         if (docked < 0) {
+            feedback.action = Cue::Reject;
             record("飞近一座星港至30单位内，才能设定航路。");
         } else {
+            feedback.action = gLiving.pendingEndpoint < 0 ? Cue::Lock :
+                              gLiving.pendingEndpoint == docked ? Cue::Select : Cue::Accept;
             openOrReplaceRoute(docked);
         }
     }
@@ -521,25 +529,33 @@ void updateLiving(ModeContext& context) {
     while (gLiving.accumulator >= 1.0f) {
         gLiving.accumulator -= 1.0f;
         stepSimulation(gLiving.baseline, world, false);
-        stepSimulation(gLiving.current, world, true);
+        if (stepSimulation(gLiving.current, world, true)) {
+            feedback.event = Cue::Cargo;
+            feedback.autonomous = true;
+        }
         if (gLiving.route.active) {
             gLiving.route.clock += 1.0f;
             if (gLiving.route.clock >= 8.0f) {
                 gLiving.route.clock -= 8.0f;
+                const bool stalled = gLiving.route.stalled;
                 deliverPlayerShipment();
+                if (!gLiving.route.stalled) {
+                    feedback.event = Cue::Cargo;
+                    feedback.autonomous = false;
+                } else if (!stalled) {
+                    feedback.event = Cue::Reject;
+                }
             }
         }
     }
 
-    if (!gLiving.comparisonReady && gLiving.current.seconds >= static_cast<int>(gLiving.comparisonSeconds)) {
+    if (!gLiving.comparisonCaptured &&
+        gLiving.current.seconds >= static_cast<int>(gLiving.comparisonSeconds)) {
         const auto& before = gLiving.baseline.civilizations[1];
         const auto& after = gLiving.current.civilizations[1];
-        gLiving.comparison = "120秒砾港：人口" + std::to_string(static_cast<int>(std::lround(after.population))) +
-                             " / 无干预" + std::to_string(static_cast<int>(std::lround(before.population))) +
-                             "，粮" + std::to_string(static_cast<int>(std::lround(after.food)));
-        gLiving.comparisonReady = true;
         record("砾港人" + std::to_string(static_cast<int>(std::lround(after.population))) +
                "/基线" + std::to_string(static_cast<int>(std::lround(before.population))));
+        gLiving.comparisonCaptured = true;
     }
     if (!gLiving.complete && gLiving.current.seconds >= static_cast<int>(gLiving.observationGoalSeconds)) {
         gLiving.complete = true;
@@ -555,7 +571,7 @@ void updateLiving(ModeContext& context) {
            << " | " << (timeScale == 0.0f ? "暂停" : timeScale == 3.0f ? "3×" : "1×")
            << " | 策略 " << policyName(static_cast<Policy>(gLiving.selectedPolicy));
     gLiving.line1 = status.str();
-    gLiving.line2 = gLiving.comparisonReady ? gLiving.comparison : routeOutcome();
+    gLiving.line2 = routeOutcome();
 
     static constexpr std::array<std::string_view, 2> hints{
         "1粮路 · 2矿路 · 3知识路 · Enter连站 · X速度",

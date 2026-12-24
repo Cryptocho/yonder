@@ -92,7 +92,12 @@ constexpr std::array<string_view, 4> titles{"星 空 探 险", "星 际 商 人"
 constexpr std::array<string_view, 4> captions{"追踪信号，绘出未知航路", "在星港间运送紧俏货物",
                                               "一艘船，牵动文明的兴衰", "让遥远的两地彼此靠近"};
 
-void menu(const Glass& g, int choice) {
+void soundKey(const Glass& g, const HudFrame& hud, float x, float y) {
+    if (hud.audioUnavailable) g.text("无音频", x, y, 14, silver);
+    else g.key("M", hud.muted ? "开声" : "静音", x, y, 24);
+}
+
+void menu(const Glass& g, int choice, const HudFrame& hud) {
     auto& b = g.b;
     g.wash({0, 0, 710, 720}, fade(ink, .72f));
     g.wordmark();
@@ -113,6 +118,7 @@ void menu(const Glass& g, int choice) {
     g.key("↑ ↓", "选择", 84, 630, 39);
     g.key("Enter", "启航", 194, 630, 51);
     g.key("Esc", "退出", 316, 630, 36);
+    soundKey(g, hud, 424, 630);
 }
 
 // Keep the sightline clear between the two upper instrument clusters.
@@ -254,8 +260,9 @@ void flightDeck(const Glass& g, const WorldState& world, const HudFrame& hud, co
         rangeReadout(g, hud.mode, *target, world.targetDistance, closing);
 
     if (!hud.showControls) {
-        b.drawRect({590, 612, 100, 35}, fade(ink, .72f));
-        g.key("H", "操作", 608, 629, 24);
+        b.drawRect({551, 612, 178, 35}, fade(ink, .72f));
+        g.key("H", "操作", 569, 629, 24);
+        soundKey(g, hud, 651, 629);
         b.popTransform();
         return;
     }
@@ -272,18 +279,19 @@ void flightDeck(const Glass& g, const WorldState& world, const HudFrame& hud, co
 
     b.drawRect({0, 665, 1280, 55}, fade(ink, .83f));
     b.drawRect({0, 665, 1280, 1}, fade(silver, .24f));
-    g.key("W S", "进退", 29, 691, 35);
-    g.key("A D", "偏航", 115, 691, 35);
-    g.key("↑ ↓", "俯仰", 201, 691, 35);
-    g.key("Q E", "滚转", 287, 691, 35);
-    g.key("Z C", "横移", 373, 691, 35);
-    g.key("R F", "升降", 459, 691, 35);
-    g.key("Space", "制动", 545, 691, 49);
-    g.key("Tab/Shift+Tab", "切换或点选目标", 647, 691, 103);
-    g.key("G", world.ship.assist ? "取消接近" : "自动接近", 871, 691, 22);
-    g.key("Backspace", "重开", 972, 691, 79);
-    g.key("Esc", "菜单", 1102, 691, 35);
-    g.key("H", "收起", 1188, 691, 24);
+    g.key("W S", "进退", 17, 691, 35);
+    g.key("A D", "偏航", 99, 691, 35);
+    g.key("↑ ↓", "俯仰", 181, 691, 35);
+    g.key("Q E", "滚转", 263, 691, 35);
+    g.key("Z C", "横移", 345, 691, 35);
+    g.key("R F", "升降", 427, 691, 35);
+    g.key("Space", "制动", 509, 691, 49);
+    g.key("Tab/Shift+Tab", "切换或点选", 606, 691, 103);
+    g.key("G", world.ship.assist ? "取消接近" : "自动接近", 801, 691, 22);
+    g.key("Backspace", "重开", 905, 691, 79);
+    g.key("Esc", "菜单", 1035, 691, 35);
+    g.key("H", "收起", 1121, 691, 24);
+    soundKey(g, hud, 1202, 691);
 }
 
 void stroke(SpriteBatch& b, vec2 from, vec2 to, Color color, float width = 2) {
@@ -401,7 +409,7 @@ int menuHit(float x, float y, float w, float h) {
 void drawHud(SpriteBatch& batch, Font& font, const WorldState& world, const HudFrame& hud, int menuChoice) {
     Glass g{batch, font};
     if (hud.mode == Mode::Menu) {
-        menu(g, menuChoice);
+        menu(g, menuChoice, hud);
         return;
     }
     const int i = world.selectedTargetIndex;
