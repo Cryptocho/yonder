@@ -63,7 +63,24 @@ MeshData globe(unsigned segments) {
     return mesh;
 }
 
-// Break up a small number of base forms, retaining hard edges on the facets.
+MeshData faceted(const MeshData& source) {
+    MeshData mesh;
+    for (std::size_t i = 0; i < source.indices.size(); i += 3) {
+        auto a = source.vertices[source.indices[i]].position;
+        auto b = source.vertices[source.indices[i + 1]].position;
+        auto c = source.vertices[source.indices[i + 2]].position;
+        auto normal = cross(b - a, c - a);
+        if (dot(normal, normal) < 1e-9f) continue;
+        for (unsigned j = 0; j < 3; ++j) {
+            auto v = source.vertices[source.indices[i + j]];
+            v.normal = normalize(normal);
+            mesh.indices.push_back(static_cast<unsigned>(mesh.vertices.size()));
+            mesh.vertices.push_back(v);
+        }
+    }
+    return mesh;
+}
+
 MeshData shard(float seed) {
     auto sphere = primitives::sphere(1, 12, 8);
     for (auto& vertex : sphere.vertices) {
@@ -73,21 +90,31 @@ MeshData shard(float seed) {
                         + .07f * std::sin(33 * p.x + 5 * p.y + 12 * p.z);
         vertex.position = p * r * vec3(1, .58f, .82f);
     }
-    MeshData mesh;
-    for (std::size_t i = 0; i < sphere.indices.size(); i += 3) {
-        auto a = sphere.vertices[sphere.indices[i]].position;
-        auto b = sphere.vertices[sphere.indices[i + 1]].position;
-        auto c = sphere.vertices[sphere.indices[i + 2]].position;
-        auto normal = cross(b - a, c - a);
-        if (dot(normal, normal) < 1e-9f) continue;
-        for (unsigned j = 0; j < 3; ++j) {
-            auto v = sphere.vertices[sphere.indices[i + j]];
-            v.normal = normalize(normal);
-            mesh.indices.push_back(static_cast<unsigned>(mesh.vertices.size()));
-            mesh.vertices.push_back(v);
-        }
+    return faceted(sphere);
+}
+
+// One crystalline crown; the mirror body has two, cleaved across its equator.
+MeshData crown() {
+    constexpr float radii[] = {0, .32f, .59f, .66f, .61f, 0};
+    constexpr float heights[] = {.88f, .65f, .37f, .19f, .058f, .058f};
+    auto crystal = primitives::sphere(1, 13, 5);
+    for (auto& vertex : crystal.vertices) {
+        unsigned layer = static_cast<unsigned>(std::round(vertex.texCoord.y * 5));
+        float a = glm::two_pi<float>() * vertex.texCoord.x;
+        float r = radii[layer] * (1 + .12f * std::sin(5 * a + layer));
+        float y = heights[layer] + .22f * r * heights[layer] * std::cos(4 * a);
+        a += .13f * layer;
+        vertex.position = {r * std::cos(a), y, r * std::sin(a)};
+        vertex.texCoord.y = std::min(1.f, 1.23f * vertex.texCoord.y);
     }
-    return mesh;
+    return faceted(crystal);
+}
+
+// Local +Y looks at the observer; texture V then increases down the screen.
+mat4 facing(vec3 eye) {
+    vec3 y = normalize(eye);
+    vec3 x = normalize(cross(std::abs(y.y) < .995f ? up : right, y));
+    return mat4(mat3(x, y, cross(x, y)));
 }
 
 MaterialHandle luminous(Renderer& renderer, vec3 light, TextureHandle texture = {},
@@ -107,7 +134,7 @@ MaterialHandle luminous(Renderer& renderer, vec3 light, TextureHandle texture = 
 
 // Each sky map was lit from the same sun, including atmosphere and ring shadows.
 struct Sky {
-    SceneObject stars, planet, rings, moon;
+    SceneObject stars, planet, rings, moon, eclipse;
 
     Sky(Renderer& renderer, const std::filesystem::path& assets) {
         auto map = [&](const char* file, float gain, bool blend = false) {
@@ -127,17 +154,26 @@ struct Sky {
         const auto east = normalize(cross(up, -lunar));
         moon = {renderer.createMesh(globe(80)), map("luna.png", 1),
                 at(lunar * 5100.f) * mat4(mat3(east, cross(-lunar, east), -lunar)) * size(.057f * 5100)};
+        vec3 disk{4100, 1350, -10000};
+        eclipse = {renderer.createMesh(primitives::plane({2, 2})), map("eclipse.png", 2.35f, true),
+                   at(disk) * facing(-disk) * size(6215), {}, {}, false};
     }
 
-    void draw(Scene& scene) const {
+    void draw(Scene& scene, bool beyond) const {
         // Only the moon has parallax. Cap the offset beyond the local sector so the
         // observer can never fly inside the astronomical backdrop.
         vec3 camera = scene.camera.position;
         vec3 parallax = camera * (kSectorHalfExtentUnits / std::max(kSectorHalfExtentUnits, length(camera)));
+        mat4 sky = beyond ? turn(1.3f, back) * turn(glm::pi<float>(), up) : mat4(1);
         for (const auto* body : {&stars, &planet, &rings, &moon}) {
             auto& object = scene.objects.emplace_back(*body);
             object.castShadow = false;
-            object.transform = at(body == &moon ? camera - parallax : camera) * object.transform;
+            object.transform = at(body == &moon ? camera - parallax : camera) * sky * object.transform;
+            if (beyond) object.emissiveMultiplier = {.89f, .57f, 1.33f};
+        }
+        if (beyond) {
+            auto& disk = scene.objects.emplace_back(eclipse);
+            disk.transform = at(camera) * disk.transform;
         }
     }
 };
@@ -162,7 +198,7 @@ struct Debris {
         for (auto& p : seeds) p = {random(rng), random(rng), random(rng)};
     }
 
-    void draw(Scene& scene, float t, bool menu, vec3 velocity) const {
+    void draw(Scene& scene, float t, bool menu, bool beyond, vec3 velocity) const {
         auto rock = [&](unsigned i, vec3 position, float radius) {
             if (radius < .01f) return; // The fade can otherwise leave a singular scale.
             auto pose = at(position) * turn(i * 2.43f, back) * turn(t * .044f + i, up) * size(radius);
@@ -181,6 +217,16 @@ struct Debris {
             rock(2, {39, -17, -44}, 3.8f);
             rock(3, {-6, -26, -56}, 1.15f);
             return;
+        }
+        if (beyond) {
+            // A broken tidal stream crosses the eclipse and recedes into the rift.
+            for (unsigned i = 0; i < 92; ++i) {
+                vec3 p = seeds[i];
+                float x = 1.2f * p.x - .18f;
+                float y = -.32f + x * (.23f + .14f * x) + p.z * .084f;
+                float z = 84 + 380 * (1 - p.x) + 46 * p.y;
+                rock(i, {x * z, y * z, -z}, .4f + 4.2f * p.y * p.y * p.y);
+            }
         }
         const vec3 camera = scene.camera.position;
         const vec3 forward = normalize(scene.camera.target - camera);
@@ -248,10 +294,12 @@ struct Fleet {
 
 struct Landmarks {
     Model station;
-    MeshHandle belt, orb, box;
-    MaterialHandle amber, cyan, alloy, solar, vortex;
+    MeshHandle belt, orb, box, crystal, portal;
+    MaterialHandle amber, cyan, alloy, solar, vortex, ice, reflection;
+    SceneObject iceRings;
 
-    Landmarks(Renderer& renderer, const std::filesystem::path& assets) {
+    Landmarks(Renderer& renderer, const std::filesystem::path& assets, const Sky& sky)
+        : iceRings{renderer.createMesh(ringMesh(.81f, 1.12f, 192)), sky.rings.material} {
         station = wyrm::assets::uploadModel(renderer, wyrm::assets::loadGlb(assets / "station.glb")).objects;
         belt = renderer.createMesh(ringMesh(.977f, 1.f, 96));
         orb = renderer.createMesh(primitives::sphere(1, 48, 32));
@@ -262,6 +310,52 @@ struct Landmarks {
         solar = renderer.createMaterial({.baseColor = {.02f, .072f, .18f, 1}, .roughness = .36f});
         vortex = luminous(renderer, vec3(2), renderer.createTexture(
             assets / "horizon.png", ImageColorSpace::SRGB));
+        crystal = renderer.createMesh(crown());
+        auto surface = renderer.createTexture(assets / "prism.png", ImageColorSpace::SRGB);
+        ice = renderer.createMaterial({.metallic = .33f, .roughness = .18f,
+            .emissive = vec3(.39f), .baseColorTexture = surface, .emissiveTexture = surface});
+        portal = renderer.createMesh(primitives::plane({2, 2}));
+        reflection = luminous(renderer, vec3(2), renderer.createTexture(
+            assets / "reflection.png", ImageColorSpace::SRGB), true);
+    }
+
+    void mirrorBody(Scene& scene, const SceneEntity& e, float t) const {
+        auto axis = at(vec(e.position)) * turn(-.42f, back) * turn(.17f, right) * size(e.radius);
+        // Emission follows the signal itself. Its timing is evidence, not an ambient effect.
+        float light = .15f + 1.43f * e.activity;
+        for (float side : {-1.f, 1.f}) {
+            auto half = axis * turn(side * t * .093f, up) * at(up * (.023f * side * e.activity));
+            scene.objects.push_back({crystal, ice, scale(half, {1, side, 1}), {}, {}, false, vec3(light)});
+            auto& ring = scene.objects.emplace_back(iceRings);
+            ring.transform = axis * at(side * .117f * up) * size(.99f + side * .047f);
+            ring.emissiveMultiplier = vec3(.19f, 1.08f, 2.28f) * light;
+            ring.castShadow = false;
+        }
+        for (int i = 0; i < 19; ++i) {
+            float a = 2.4f * i + t * .12f;
+            auto p = axis * turn(a, up) * at({1.f + .14f * std::sin(i * 5.f), .28f * std::cos(3 * a), 0});
+            p = p * turn(a * 3, back) * size(.08f + .055f * std::cos(i * 2.f));
+            scene.objects.push_back({crystal, ice, p, {}, {}, false, vec3(1.4f * light)});
+        }
+        scene.objects.push_back({orb, cyan, scale(axis, {.56f, .07f, .56f}), {}, {}, false, vec3(light)});
+        scene.lighting.pointLights.push_back({vec(e.position), {.06f, .63f, 1}, 30 * e.activity,
+                                              e.radius, .52f * e.radius});
+    }
+
+    void passage(Scene& scene, const SceneEntity& e, float t) const {
+        auto frame = at(vec(e.position)) * facing(scene.camera.position - vec(e.position))
+                   * turn(-.16f, up) * size(e.radius);
+        frame = scale(frame, {.82f, 1, 1.12f});
+        float light = .68f + .24f * e.activity;
+        scene.objects.push_back({portal, reflection, frame, {}, {}, false, vec3(light)});
+        scene.objects.push_back({belt, cyan, frame * size(.89f), {}, {}, false, vec3(light)});
+        for (int i = 0; i < 16; ++i) {
+            float a = i * glm::pi<float>() / 8 + .13f * t;
+            auto p = frame * turn(a, up) * at({.99f, .06f * std::cos(3 * a), 0})
+                   * turn(1.24f, right) * turn(.21f, back);
+            p = scale(p, {.091f, i % 4 == 0 ? .36f : .23f, .12f});
+            scene.objects.push_back({crystal, ice, p});
+        }
     }
 
     void draw(Scene& scene, const SceneEntity& e, float t, unsigned index, const Debris& debris) const {
@@ -317,27 +411,8 @@ struct Landmarks {
                            * size(1 - i * .13f);
                 scene.objects.push_back({belt, i ? amber : cyan, plane, {}, {}, false, vec3(pulse)});
             }
-        } else if (e.kind == EntityKind::Signal) {
-            auto probe = center * turn(.43f, back) * turn(.44f * t, up) * size(e.radius);
-            scene.objects.push_back({box, alloy, scale(probe, {.21f, 1.65f, .21f})});
-            scene.objects.push_back({box, solar, scale(probe, {.24f, .9f, .26f})});
-            for (float side : {-1.f, 1.f}) {
-                auto panel = probe * at(right * (side * .55f));
-                scene.objects.push_back({box, alloy, scale(panel, {.92f, .045f, .08f})});
-                for (float x : {-.26f, 0.f, .26f}) {
-                    auto cell = panel * at(right * x);
-                    scene.objects.push_back({box, solar, scale(cell, {.24f, .52f, .06f})});
-                    scene.objects.push_back({box, alloy, scale(cell, {.012f, .54f, .08f})});
-                }
-                auto fin = probe * at(up * (.48f * side));
-                scene.objects.push_back({box, cyan, scale(fin, {.25f, .055f, .26f})});
-            }
-            scene.objects.push_back({orb, amber, probe * at(up * .85f) * size(.17f), {}, {}, false,
-                                     vec3(2 * pulse)});
-            float ping = glm::fract(t * .66f);
-            auto wave = probe * at(up * .85f) * size(.3f + ping);
-            scene.objects.push_back({belt, amber, wave, {}, {}, false, vec3(1 - ping)});
-        }
+        } else if (e.id == kEntitySignal0) mirrorBody(scene, e, t);
+        else if (e.id == kEntitySignal1) passage(scene, e, t);
     }
 };
 
@@ -379,10 +454,8 @@ struct Orbit::Impl {
 
     Impl(wyrm::graphics::Device& gpu, const std::filesystem::path& assets)
         : device(gpu), renderer(gpu), sky(renderer, assets), debris(renderer, assets),
-          fleet(renderer, assets), landmarks(renderer, assets) {
+          fleet(renderer, assets), landmarks(renderer, assets, sky) {
         scene.sky.enabled = false;
-        scene.lighting.ambientColor = {.094f, .135f, .208f};
-        scene.lighting.directional = {-sun, {1, .83f, .64f}, 5.2f, 16, .1f, 64, 1024};
         scene.camera.nearPlane = .5f;
         scene.camera.farPlane = 32000;
         renderer.setSettings({.ibl = false, .volume = false, .fog = false, .bloomThreshold = 1.12f,
@@ -393,6 +466,11 @@ struct Orbit::Impl {
         scene.objects.clear();
         scene.debugLines.clear();
         scene.lighting.pointLights.clear();
+        bool beyond = !menu && world.beyond;
+        scene.lighting.ambientColor = beyond ? vec3(.12f, .087f, .23f) : vec3(.094f, .135f, .208f);
+        scene.lighting.directional = beyond
+            ? DirectionalLight{{-.28f, -.22f, 1}, {1, .6f, .77f}, 7, 16, .1f, 64, 1024}
+            : DirectionalLight{-sun, {1, .83f, .64f}, 5.2f, 16, .1f, 64, 1024};
         float t = world.simulationTime;
         const auto& ship = world.ship;
         auto& camera = scene.camera;
@@ -433,8 +511,8 @@ struct Orbit::Impl {
         if (aspect < canvasAspect)
             camera.verticalFovRadians = 2 * std::atan(std::tan(.5f * camera.verticalFovRadians)
                                                      * canvasAspect / aspect);
-        sky.draw(scene);
-        debris.draw(scene, t, menu, vec(ship.velocity));
+        sky.draw(scene, beyond);
+        debris.draw(scene, t, menu, beyond, vec(ship.velocity));
         fleet.draw(scene, pose, t, thrust);
         renderer.renderFrame(scene);
     }
@@ -452,13 +530,14 @@ void Orbit::populateWorld(WorldState& world) {
         {kEntityGravel, "砾港", Station, {-60, 48, -342}, {}, 10},
         {kEntityEmber, "烬环", Station, {290, -60, -380}, {}, 10},
         {kEntityFarLamp, "远灯", Station, {95, 114, 424}, {}, 10},
-        {kEntitySignal0, "信标", Signal, {}, {}, 4, false, false},
-        {kEntitySignal1, "回波", Signal, {}, {}, 4, false, false},
+        {kEntitySignal0, "冰镜星", Signal, {}, {}, 10, false, false},
+        {kEntitySignal1, "镜脊航口", Signal, {}, {}, 8, false, false},
         {kEntityAnomalyGate0, "异常入口", Anomaly, {}, {}, 8, false, false},
         {kEntityAnomalyGate1, "异常出口", Anomaly, {}, {}, 8, false, false}
     }};
     world.entities = impl_->sector;
     world.convoys = {};
+    world.beyond = false;
 }
 
 void Orbit::render(const WorldState& world, Mode mode) {

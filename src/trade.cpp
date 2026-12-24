@@ -386,8 +386,8 @@ void updateTrade(ModeContext& context) {
     buildRows(world, dock);
 
     static constexpr std::array<std::string_view, 2> hints{
-        "X换货 · 1买 · 2卖",
-        "Enter选舱型 · 3付费安装",
+        "1买至多3件 · 2卖当前货类全部",
+        "X换货 · Enter选舱型 · 3付费安装",
     };
     hud.mode = Mode::Trade;
     hud.title = {};

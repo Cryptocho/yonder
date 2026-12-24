@@ -52,4 +52,13 @@ if(BUILD_TESTING)
     target_compile_features(yonder_trade_regression_test PRIVATE cxx_std_20)
     target_link_libraries(yonder_trade_regression_test PRIVATE yonder_sim)
     add_test(NAME yonder.trade_regression COMMAND yonder_trade_regression_test)
+
+    add_executable(yonder_signal_mode_test
+        tests/signal_mode_test.cpp
+        src/explore.cpp
+        src/anomaly.cpp
+    )
+    target_compile_features(yonder_signal_mode_test PRIVATE cxx_std_20)
+    target_include_directories(yonder_signal_mode_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME yonder.signal_mode COMMAND yonder_signal_mode_test)
 endif()

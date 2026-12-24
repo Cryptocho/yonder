@@ -155,6 +155,7 @@ struct WorldState {
     float simulationTime{};
     int selectedTargetIndex{-1};
     float targetDistance{std::numeric_limits<float>::infinity()}; // Current target distance in u.
+    bool beyond{};
 };
 
 void advanceFlight(WorldState& world, const InputFrame& input, float dt);

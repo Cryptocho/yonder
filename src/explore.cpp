@@ -1,60 +1,57 @@
 #include "game.hpp"
 
 #include <array>
-#include <bit>
 #include <cmath>
-#include <cstdint>
+#include <cstdio>
 #include <string_view>
 
 namespace yonder {
 namespace {
 
-struct StationReading {
-    std::string_view id;
-    std::string_view display;
-    int codeIndex;
-};
-
-constexpr std::array<StationReading, 4> stations{{
-    {kEntityQinghe, "青穗·周期01", 0},
-    {kEntityGravel, "砾港·周期10", 1},
-    {kEntityEmber, "烬环·周期11", 2},
-    {kEntityFarLamp, "远灯·周期01", 0},
-}};
+constexpr float kPulseSpeed = 100.0f;
+constexpr float kBodyAlongBaseline = 55.0f;
+constexpr float kMouthAlongBaseline = 120.0f;
+constexpr float kCandidateToleranceSeconds = 0.48f;
+constexpr Vec3 kBeyondBodyPosition{-14.0f, 8.0f, -48.0f};
 
 struct ExploreState {
-    std::uint8_t sampled{};
-    std::array<int, 3> firstForCode{{-1, -1, -1}};
-    int pairA{-1};
-    int pairB{-1};
-    bool bodyScanned{};
-    bool complete{};
-    Vec3 midpoint{};
-    Vec3 axis{0.0f, 0.0f, 1.0f};
-    std::string_view lastReading{"—"};
-    std::string_view pairLabel{"—"};
-    std::array<HudRow, 2> rows{{
-        {"采样", "0 / 4"},
-        {"最近", "—"},
+    float clock{};
+    bool bodyIdentified{};
+    bool qingheMeasured{};
+    bool gravelMeasured{};
+    bool candidateChosen{};
+    bool candidateVerified{};
+    int hypothesis{};
+    bool enteredBeyond{};
+    std::string_view notice{};
+    float noticeTime{};
+    std::array<char, 16> qingheReturn{};
+    std::array<char, 16> gravelReturn{};
+    std::array<char, 16> liveReturn{};
+    std::array<HudRow, 4> rows{{
+        {"冰镜码", "未识别"},
+        {"青穗", "未测"},
+        {"砾港", "未测"},
+        {"即时回时", "—"},
     }};
 };
 
 ExploreState state;
 
-float length(Vec3 v) {
-    return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+Vec3 add(Vec3 a, Vec3 b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
 }
 
 Vec3 subtract(Vec3 a, Vec3 b) {
     return {a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
-Vec3 add(Vec3 a, Vec3 b) {
-    return {a.x + b.x, a.y + b.y, a.z + b.z};
-}
-
 Vec3 scale(Vec3 v, float amount) {
     return {v.x * amount, v.y * amount, v.z * amount};
+}
+
+float length(Vec3 v) {
+    return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
 }
 
 SceneEntity* findEntity(WorldState& world, std::string_view id) {
@@ -75,202 +72,327 @@ bool inRange(const WorldState& world, const SceneEntity& entity, float range) {
     return length(subtract(entity.position, world.ship.position)) <= range;
 }
 
-int stationIndex(std::string_view id) {
-    for (int i = 0; i < static_cast<int>(stations.size()); ++i) {
-        if (stations[static_cast<std::size_t>(i)].id == id) return i;
-    }
-    return -1;
-}
+struct Baseline {
+    Vec3 qinghe{};
+    Vec3 gravel{};
+    Vec3 axis{0.0f, 0.0f, -1.0f};
+    float span{};
+    Vec3 body{};
+    Vec3 mouth{};
+};
 
-void revealBody(WorldState& world, int first, int second) {
-    state.pairA = first;
-    state.pairB = second;
+Baseline baselineFor(WorldState& world) {
+    Baseline result;
     const auto* qinghe = findEntity(world, kEntityQinghe);
-    const auto* farLamp = findEntity(world, kEntityFarLamp);
-    if (qinghe && farLamp) {
-        state.midpoint = scale(add(qinghe->position, farLamp->position), 0.5f);
-        Vec3 baseline = subtract(farLamp->position, qinghe->position);
-        const float baselineLength = length(baseline);
-        if (baselineLength > 0.001f) state.axis = scale(baseline, 1.0f / baselineLength);
-    }
-    state.pairLabel = "青穗 × 远灯";
+    const auto* gravel = findEntity(world, kEntityGravel);
+    if (qinghe) result.qinghe = qinghe->position;
+    if (gravel) result.gravel = gravel->position;
+    Vec3 line = subtract(result.gravel, result.qinghe);
+    result.span = length(line);
+    if (result.span > 0.001f) result.axis = scale(line, 1.0f / result.span);
+    result.body = add(result.qinghe, scale(result.axis, kBodyAlongBaseline));
+    result.mouth = add(result.qinghe, scale(result.axis, kMouthAlongBaseline));
+    return result;
 }
 
-void setHud(ModeContext& context, SceneEntity* signal0, SceneEntity* signal1) {
+Vec3 candidatePosition(const Baseline& baseline, int hypothesis) {
+    float along = kMouthAlongBaseline;
+    if (hypothesis == 2) along = baseline.span - kMouthAlongBaseline;
+    if (hypothesis == 3) along = baseline.span * 0.5f;
+    return add(baseline.qinghe, scale(baseline.axis, along));
+}
+
+float roundTrip(Vec3 from, Vec3 source) {
+    return 2.0f * length(subtract(source, from)) / kPulseSpeed;
+}
+
+void formatReturn(std::array<char, 16>& buffer, float seconds) {
+    std::snprintf(buffer.data(), buffer.size(), "%.1fs", seconds);
+}
+
+std::string_view candidateName(int hypothesis) {
+    switch (hypothesis) {
+        case 1: return "青穗侧";
+        case 2: return "砾港侧";
+        case 3: return "等距点";
+        default: return "未预测";
+    }
+}
+
+void arriveBeyond(WorldState& world, SceneEntity* landmark) {
+    world.beyond = true;
+    for (auto& entity : world.entities) {
+        entity.visible = false;
+        entity.selectable = false;
+        entity.activity = 0.0f;
+        entity.velocity = {};
+    }
+    if (landmark) {
+        landmark->label = "冰镜星";
+        landmark->position = kBeyondBodyPosition;
+        landmark->radius = 14.0f;
+        landmark->visible = true;
+        landmark->selectable = true;
+        landmark->activity = 1.0f;
+        world.selectedTargetIndex = static_cast<int>(landmark - world.entities.data());
+    }
+    world.ship.position = {};
+    world.ship.velocity = {};
+    world.ship.yaw = 0.0f;
+    world.ship.pitch = 0.0f;
+    world.ship.roll = 0.0f;
+    world.ship.assist = false;
+    state.enteredBeyond = true;
+}
+
+void setHud(ModeContext& context, SceneEntity* body, SceneEntity* mouth,
+            const Baseline& baseline) {
     auto& hud = context.hud;
     hud.mode = Mode::Explore;
-    hud.title = "信号与预报";
-    hud.hints = {};
-    hud.progress = 0.08f + 0.12f * static_cast<float>(std::popcount(state.sampled));
-
-    const int count = std::popcount(state.sampled);
-    state.rows[0].value = count == 0 ? "0 / 4" : count == 1 ? "1 / 4" : count == 2 ? "2 / 4" :
-                          count == 3 ? "3 / 4" : "4 / 4";
-    state.rows[1].value = state.lastReading;
     hud.rows = state.rows;
 
-    static constexpr std::array<std::string_view, 1> sampleHint{"X 采样"};
-    static constexpr std::array<std::string_view, 1> bodyHint{"X 识别"};
-    static constexpr std::array<std::string_view, 1> routeHint{"Enter 穿航口"};
-
-    if (state.complete) {
-        hud.title = "远方已入图";
-        hud.line1 = "预报成真：镜脊外，回声仍向远处延伸。";
-        hud.line2 = "发现已记入航图；Backspace 可重新追迹。";
+    if (state.enteredBeyond || context.world.beyond) {
+        hud.title = "视界之外";
+        hud.line1 = "越过镜门：冰镜星悬在陌生日蚀上方。";
+        hud.line2 = "航道已成；继续自由飞行与观测。";
+        hud.rows = {};
         hud.progress = 1.0f;
-        hud.hints = routeHint;
-        if (signal1) signal1->label = "镜脊·已记录";
+        hud.hints = {};
         return;
     }
 
-    if (state.bodyScanned) {
-        hud.title = "预测兑现";
-        hud.line1 = "镜体回声沿基线越过远灯，航口已显。";
-        hud.line2 = "亲自飞到镜脊；Enter 穿过它。";
-        hud.progress = 0.78f;
-        hud.hints = routeHint;
-        if (signal0) signal0->activity = 0.9f;
-        if (signal1) signal1->activity = 1.0f;
-        return;
+    static constexpr std::array<std::string_view, 1> identifyHints{"X 识别"};
+    static constexpr std::array<std::string_view, 1> sampleHints{"X 采样"};
+    static constexpr std::array<std::string_view, 1> predictHints{"1/2/3 作预测"};
+    static constexpr std::array<std::string_view, 2> verifyHints{"1/2/3 改预测", "X 核对"};
+    static constexpr std::array<std::string_view, 1> enterHints{"Enter 穿门"};
+    hud.title = "冰镜回声";
+    hud.progress = 0.08f;
+    hud.hints = identifyHints;
+    if (state.bodyIdentified) {
+        hud.title = "同源脉冲";
+        hud.progress = 0.22f;
+        hud.hints = sampleHints;
+    }
+    if (state.bodyIdentified && state.qingheMeasured && state.gravelMeasured) {
+        hud.title = "两站测距";
+        hud.progress = 0.55f;
+        hud.hints = predictHints;
+    }
+    if (state.candidateChosen) {
+        hud.title = candidateName(state.hypothesis);
+        hud.progress = 0.68f;
+        hud.hints = verifyHints;
+    }
+    if (state.candidateVerified) {
+        hud.title = "回声闭合";
+        hud.progress = 0.88f;
+        hud.hints = enterHints;
     }
 
-    if (state.pairA >= 0) {
-        hud.title = "同拍回声";
-        hud.line1 = "青穗与远灯周期码同为01。";
-        hud.line2 = "下一拍可预报；测向回声指向基线中点。";
-        hud.progress = 0.52f;
-        hud.hints = bodyHint;
-        if (signal0) {
-            signal0->label = "折光体";
-            signal0->visible = true;
-            signal0->selectable = true;
-            signal0->position = state.midpoint;
-            signal0->activity = 0.75f;
+    const bool bright = std::fmod(state.clock, 2.0f) < 1.0f;
+    if (body) {
+        body->activity = bright ? 1.0f : 0.05f;
+    }
+    const Vec3 source = state.candidateChosen ? baseline.mouth : baseline.body;
+    formatReturn(state.liveReturn, roundTrip(context.world.ship.position, source));
+    state.rows[0] = {"冰镜码", state.bodyIdentified
+        ? (bright ? "亮·01/2s" : "暗·01/2s") : "未识别"};
+    state.rows[1] = {"青穗", state.qingheMeasured ? std::string_view(state.qingheReturn.data()) : "未测"};
+    state.rows[2] = {"砾港", state.gravelMeasured ? std::string_view(state.gravelReturn.data()) : "未测"};
+    state.rows[3] = {state.candidateChosen ? "候选回时" : "镜体返时", state.liveReturn.data()};
+    hud.rows = state.rows;
+
+    if (state.noticeTime > 0.0f) {
+        hud.line1 = state.notice;
+        hud.line2 = state.candidateVerified
+            ? "镜门30u内按 Enter，穿越后继续自由飞行。"
+            : (state.candidateChosen
+                ? "即时回时会随飞行变化；X 在候选点核对。"
+                : "观测与预测都不自动驾驶；请亲自飞行。");
+    } else if (state.candidateVerified) {
+        hud.title = "回声闭合";
+        hud.line1 = "预测点的回时归零；银蓝镜门稳定显现。";
+        hud.line2 = "飞至镜门30u内按 Enter，亲自穿越。";
+        hud.progress = 0.88f;
+        hud.hints = enterHints;
+        if (mouth) {
+            mouth->label = "银蓝镜门";
+            mouth->activity = 1.0f;
         }
-        if (signal1) {
-            signal1->visible = false;
-            signal1->selectable = false;
-        }
-        state.rows[1].value = state.pairLabel;
-        hud.rows = state.rows;
         return;
-    }
-
-    if (count == 0) {
-        hud.line1 = "陌生天体的回波，藏着可预测的下一拍。";
-        hud.line2 = "X 采样任意台站；比较相同节律，不必全访。";
+    } else if (state.candidateChosen) {
+        hud.title = candidateName(state.hypothesis);
+        hud.line1 = "候选点已落在空间中；还不是已知航门。";
+        hud.line2 = "飞到候选回波；返时不归零就改预测。";
+        hud.progress = 0.68f;
+        hud.hints = verifyHints;
+        if (mouth) {
+            mouth->label = "候选回波";
+            mouth->activity = 0.18f;
+        }
+        return;
+    } else if (state.bodyIdentified && state.qingheMeasured && state.gravelMeasured) {
+        hud.title = "两站测距";
+        hud.line1 = "两处同源往返已留在接收谱。";
+        hud.line2 = "短回时端更近；1青穗 / 2砾港 / 3等距。";
+        hud.progress = 0.55f;
+        hud.hints = predictHints;
+    } else if (state.bodyIdentified) {
+        hud.title = "同源脉冲";
+        hud.line1 = "冰镜码01每2.0s重复；返时可测距离。";
+        hud.line2 = "在青穗与砾港各采一次同源回波。";
+        hud.progress = 0.22f + (state.qingheMeasured || state.gravelMeasured ? 0.12f : 0.0f);
+        hud.hints = sampleHints;
     } else {
-        hud.line1 = "样本已留：相同码才共享一段过去。";
-        hud.line2 = "再采一站；若节律不同，换个方向追踪。";
+        hud.title = "冰镜回声";
+        hud.line1 = "冰环体亮灭重复；接收返时随飞行变化。";
+        hud.line2 = "飞近后按 X 识别周期，再追同源回波。";
+        hud.progress = 0.08f;
+        hud.hints = identifyHints;
     }
-    hud.hints = sampleHint;
+
+    if (state.noticeTime <= 0.0f && !state.candidateChosen &&
+        state.bodyIdentified && !(state.qingheMeasured && state.gravelMeasured)) {
+        hud.line1 = state.qingheMeasured ? "青穗回时已留；还需砾港的同源读数。"
+                    : state.gravelMeasured ? "砾港回时已留；还需青穗的同源读数。"
+                    : hud.line1;
+    }
+    if (body && !state.bodyIdentified) body->label = "冰环镜体";
+    if (mouth && !state.candidateChosen) {
+        mouth->visible = false;
+        mouth->selectable = false;
+        mouth->activity = 0.0f;
+    }
 }
 
 } // namespace
 
 void resetExplore() {
     state = {};
-    state.firstForCode = {{-1, -1, -1}};
-    state.axis = {0.0f, 0.0f, 1.0f};
-    state.lastReading = "—";
-    state.pairLabel = "—";
+    state.qingheReturn.fill('\0');
+    state.gravelReturn.fill('\0');
+    state.liveReturn.fill('\0');
 }
 
 void updateExplore(ModeContext& context) {
     auto& world = context.world;
-    SceneEntity* signal0 = findEntity(world, kEntitySignal0);
-    SceneEntity* signal1 = findEntity(world, kEntitySignal1);
-
-    if (signal0 && state.pairA < 0) {
-        signal0->visible = false;
-        signal0->selectable = false;
-        signal0->activity = 0.0f;
-    }
-    if (signal1 && !state.bodyScanned) {
-        signal1->visible = false;
-        signal1->selectable = false;
-        signal1->activity = 0.0f;
+    SceneEntity* body = findEntity(world, kEntitySignal0);
+    SceneEntity* mouth = findEntity(world, kEntitySignal1);
+    if (world.beyond) {
+        setHud(context, body, mouth, {});
+        return;
     }
 
-    if (signal1 && state.bodyScanned) {
-        signal1->label = "镜脊航口";
-        signal1->visible = true;
-        signal1->selectable = true;
-        signal1->position = add(state.midpoint, scale(state.axis, 320.0f));
-        signal1->activity = state.complete ? 1.0f : 0.8f;
+    const Baseline baseline = baselineFor(world);
+    if (body) {
+        body->label = "冰环镜体";
+        body->position = baseline.body;
+        body->radius = 10.0f;
+        body->visible = true;
+        body->selectable = true;
+    }
+    if (mouth) {
+        mouth->radius = 8.0f;
+        if (state.candidateChosen) {
+            mouth->label = state.candidateVerified ? "银蓝镜门" : "候选回波";
+            mouth->position = candidatePosition(baseline, state.hypothesis);
+            mouth->visible = true;
+            mouth->selectable = true;
+            mouth->activity = state.candidateVerified ? 1.0f : 0.18f;
+        } else {
+            mouth->visible = false;
+            mouth->selectable = false;
+            mouth->activity = 0.0f;
+        }
     }
 
+    state.clock += context.dt;
+    state.noticeTime = std::fmax(0.0f, state.noticeTime - context.dt);
     const InputFrame& input = context.input;
     SceneEntity* selected = selectedEntity(world);
+
     if (input.wasPressed(Action::Scan) && selected) {
-        const int index = stationIndex(selected->id);
-        if (index >= 0) {
-            if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
-                state.lastReading = "太远";
-            } else if (state.sampled & (1u << index)) {
-                state.lastReading = "已留样";
+        if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
+            state.notice = "采样太远：X 需在24u内。";
+            state.noticeTime = 3.0f;
+        } else if (selected->id == kEntitySignal0) {
+            if (!state.bodyIdentified) {
+                state.bodyIdentified = true;
+                state.notice = "识别完成：01 周期码每2.0s重复。";
             } else {
-                state.sampled |= static_cast<std::uint8_t>(1u << index);
-                const auto& reading = stations[static_cast<std::size_t>(index)];
-                state.lastReading = reading.display;
-                const int previous = state.firstForCode[static_cast<std::size_t>(reading.codeIndex)];
-                if (previous >= 0) {
-                    revealBody(world, previous, index);
-                    if (signal0) {
-                        signal0->visible = true;
-                        signal0->selectable = true;
-                        signal0->label = "折光体";
-                        signal0->position = state.midpoint;
-                    }
-                } else {
-                    state.firstForCode[static_cast<std::size_t>(reading.codeIndex)] = index;
-                }
+                state.notice = "同一脉冲仍稳定重复；相位没有漂移。";
             }
-        } else if (selected->id == kEntitySignal0 && state.pairA >= 0) {
-            if (!inRange(world, *selected, kTargetAcquireRangeUnits)) {
-                state.lastReading = "镜体太远";
+            state.noticeTime = 3.0f;
+        } else if (selected->id == kEntityQinghe || selected->id == kEntityGravel) {
+            if (!state.bodyIdentified) {
+                state.notice = "先识别冰镜体；否则无法确认同源脉冲。";
+            } else if (selected->id == kEntityQinghe) {
+                state.qingheMeasured = true;
+                formatReturn(state.qingheReturn,
+                             roundTrip(selected->position, baseline.mouth));
+                state.notice = "青穗同源回时已记入谱。";
             } else {
-                state.bodyScanned = true;
-                if (signal1) {
-                    signal1->visible = true;
-                    signal1->selectable = true;
-                    signal1->label = "镜脊航口";
-                    signal1->position = add(state.midpoint, scale(state.axis, 320.0f));
-                    signal1->activity = 0.8f;
-                }
-                state.lastReading = "预报兑现";
+                state.gravelMeasured = true;
+                formatReturn(state.gravelReturn,
+                             roundTrip(selected->position, baseline.mouth));
+                state.notice = "砾港同源回时已记入谱。";
             }
+            state.noticeTime = 3.0f;
+        } else if (selected->id == kEntitySignal1 && state.candidateChosen) {
+            const float residual = roundTrip(world.ship.position, baseline.mouth);
+            if (residual <= kCandidateToleranceSeconds) {
+                state.candidateVerified = true;
+                selected->label = "银蓝镜门";
+                selected->activity = 1.0f;
+                state.notice = "回时归零：候选与回声源重合。";
+            } else {
+                state.notice = "候选仍有残响；当前点不是回声源。";
+            }
+            state.noticeTime = 3.5f;
         }
     }
 
     selected = selectedEntity(world);
-    if (input.wasPressed(Action::Interact) && selected && signal1 &&
-        selected->id == kEntitySignal1 && state.bodyScanned) {
-        if (inRange(world, *signal1, kDockingRangeUnits)) {
-            state.complete = true;
-            world.ship.position = add(signal1->position, scale(state.axis, 100.0f));
-            world.ship.velocity = {};
-        } else {
-            state.lastReading = "航口太远";
+    int requestedHypothesis = 0;
+    if (input.wasPressed(Action::Option1)) requestedHypothesis = 1;
+    if (input.wasPressed(Action::Option2)) requestedHypothesis = 2;
+    if (input.wasPressed(Action::Option3)) requestedHypothesis = 3;
+    if (requestedHypothesis != 0) {
+        if (!state.bodyIdentified || !state.qingheMeasured || !state.gravelMeasured) {
+            state.notice = "先留两处同源回时，再提出位置预测。";
+            state.noticeTime = 3.0f;
+        } else if (!state.candidateVerified) {
+            state.hypothesis = requestedHypothesis;
+            state.candidateChosen = true;
+            if (mouth) {
+                mouth->label = "候选回波";
+                mouth->position = candidatePosition(baseline, requestedHypothesis);
+                mouth->visible = true;
+                mouth->selectable = true;
+                mouth->activity = 0.18f;
+            }
+            state.notice = "预测已落在空间中；飞去核对回时。";
+            state.noticeTime = 3.0f;
         }
     }
 
-    if (signal0 && state.pairA >= 0) {
-        signal0->label = "折光体";
-        signal0->visible = true;
-        signal0->selectable = true;
-        signal0->position = state.midpoint;
-        signal0->activity = state.bodyScanned ? 0.9f : 0.65f;
-    }
-    if (signal1 && state.bodyScanned) {
-        signal1->visible = true;
-        signal1->selectable = true;
-        signal1->label = state.complete ? "镜脊·已记录" : "镜脊航口";
-        signal1->position = add(state.midpoint, scale(state.axis, 320.0f));
-        signal1->activity = state.complete ? 1.0f : 0.8f;
+    selected = selectedEntity(world);
+    if (input.wasPressed(Action::Interact) && selected && selected->id == kEntitySignal1) {
+        if (!state.candidateVerified) {
+            state.notice = "这是候选回波；X 核对后才会成为镜门。";
+            state.noticeTime = 3.0f;
+        } else if (inRange(world, *selected, kDockingRangeUnits)) {
+            arriveBeyond(world, body);
+            state.notice = "穿越完成";
+            state.noticeTime = 0.0f;
+        } else {
+            state.notice = "镜门太远：Enter 需在30u内。";
+            state.noticeTime = 3.0f;
+        }
     }
 
-    setHud(context, signal0, signal1);
+    setHud(context, body, mouth, baseline);
 }
 
 } // namespace yonder

@@ -307,12 +307,12 @@ void stepSimulation(Simulation& simulation, const WorldState& world, bool writeH
 void openOrReplaceRoute(int endpoint) {
     if (gLiving.pendingEndpoint < 0) {
         gLiving.pendingEndpoint = endpoint;
-        record("端点 " + std::string(civName(endpoint)) + " 已标记；飞至另一港确认。");
+        record(std::string(civName(endpoint)) + "设为起点；飞至另一港按Enter连线。");
         return;
     }
     if (gLiving.pendingEndpoint == endpoint) {
         gLiving.pendingEndpoint = -1;
-        record("端点已撤销；可重新选择两座星港。");
+        record(std::string("已取消") + std::string(civName(endpoint)) + "起点，可重选两港。");
         return;
     }
     const int a = gLiving.pendingEndpoint;
@@ -415,13 +415,14 @@ void updateStationActivity(WorldState& world, const std::array<int, kCivilizatio
 }
 
 [[nodiscard]] std::string routeDescription() {
-    if (!gLiving.route.active) {
-        if (gLiving.pendingEndpoint >= 0) return std::string(civName(gLiving.pendingEndpoint)) + "已标端；需第二港";
-        return std::string("未开：") + std::string(policyName(static_cast<Policy>(gLiving.selectedPolicy))) + "贸易";
+    if (gLiving.pendingEndpoint >= 0) {
+        return std::string(gLiving.route.active ? "改线首站 " : "首站 ") +
+               std::string(civName(gLiving.pendingEndpoint));
     }
+    if (!gLiving.route.active) return "未连接";
     const auto policy = gLiving.route.policy;
     return std::string(civName(gLiving.route.from)) + "→" + std::string(civName(gLiving.route.to)) +
-           " " + std::string(policyName(policy)) + " " + std::to_string(gLiving.route.shipments);
+           " " + std::string(policyName(policy)) + " 已运" + std::to_string(gLiving.route.shipments) + "趟";
 }
 
 void buildRows() {
@@ -431,17 +432,51 @@ void buildRows() {
         const auto& civ = gLiving.current.civilizations[index];
         const auto& baseline = gLiving.baseline.civilizations[index];
         auto& value = gLiving.rowValues[index + 1];
-        value = "人" + std::to_string(static_cast<int>(std::lround(civ.population))) +
-                formatDelta(civ.population - baseline.population) +
-                "粮" + std::to_string(static_cast<int>(std::lround(civ.food))) +
-                "矿" + std::to_string(static_cast<int>(std::lround(civ.ore))) +
-                "科" + formatTech(civ.technology);
+        value = "人" + std::to_string(static_cast<int>(std::lround(civ.population)));
+        const float populationDelta = civ.population - baseline.population;
+        if (std::lround(populationDelta) != 0) value += "(" + formatDelta(populationDelta) + ")";
+        value += "\t粮" + std::to_string(static_cast<int>(std::lround(civ.food))) +
+                 "\t矿" + std::to_string(static_cast<int>(std::lround(civ.ore))) +
+                 "\t科" + formatTech(civ.technology);
         gLiving.rows[index + 1] = {kNames[index], value};
     }
     for (std::size_t index = 0; index < gLiving.history.size(); ++index) {
         gLiving.rowValues[index + 5] = gLiving.history[index].empty() ? "等待新的因果变化" : gLiving.history[index];
         gLiving.rows[index + 5] = {"记录", gLiving.rowValues[index + 5]};
     }
+}
+
+[[nodiscard]] std::string routeOutcome() {
+    if (!gLiving.route.active) {
+        if (gLiving.pendingEndpoint >= 0) {
+            return std::string("首站") + std::string(civName(gLiving.pendingEndpoint)) +
+                   "已选；另一港按Enter连线。";
+        }
+        return "人口括号=无干预差；在本站按Enter设起点。";
+    }
+    if (gLiving.pendingEndpoint >= 0) {
+        return std::string("旧线继续；改线首站") + std::string(civName(gLiving.pendingEndpoint)) +
+               "，另一港按Enter。";
+    }
+    if (gLiving.route.shipments == 0) return "新航路已开；首船约8秒后发出。";
+
+    const auto& destination = gLiving.current.civilizations[static_cast<std::size_t>(gLiving.route.to)];
+    const auto& baseline = gLiving.baseline.civilizations[static_cast<std::size_t>(gLiving.route.to)];
+    const std::string count = std::to_string(gLiving.route.shipments);
+    const std::string_view name = civName(gLiving.route.to);
+    if (gLiving.route.policy == Policy::Food) {
+        const int delta = static_cast<int>(std::lround(destination.population - baseline.population));
+        return "粮路" + count + "趟：" + std::string(name) + "粮" +
+               std::to_string(static_cast<int>(std::lround(destination.food))) +
+               (delta == 0 ? "，人口与基线相同" : "，人口差" + formatDelta(destination.population - baseline.population) + "(无干预)");
+    }
+    if (gLiving.route.policy == Policy::Ore) {
+        return "矿路" + count + "趟：" + std::string(name) + "矿" +
+               std::to_string(static_cast<int>(std::lround(destination.ore))) + " 科" +
+               formatTech(destination.technology);
+    }
+    return "知路" + count + "趟：" + std::string(name) + "科" + formatTech(destination.technology) +
+           "(无干预" + formatTech(baseline.technology) + ")";
 }
 
 } // namespace
@@ -520,17 +555,11 @@ void updateLiving(ModeContext& context) {
            << " | " << (timeScale == 0.0f ? "暂停" : timeScale == 3.0f ? "3×" : "1×")
            << " | 策略 " << policyName(static_cast<Policy>(gLiving.selectedPolicy));
     gLiving.line1 = status.str();
-    if (gLiving.comparisonReady) gLiving.line2 = gLiving.comparison;
-    else if (docked >= 0 && gLiving.pendingEndpoint >= 0) {
-        gLiving.line2 = std::string(civName(docked)) + "确认第二端；人口Δ对照无干预基线。";
-    } else if (docked >= 0) {
-        gLiving.line2 = std::string(civName(docked)) + "可标端；第二港确认后货船自主往返。";
-    } else {
-        gLiving.line2 = "飞近星港连路；人口Δ对照无玩家基线。";
-    }
+    gLiving.line2 = gLiving.comparisonReady ? gLiving.comparison : routeOutcome();
 
-    static constexpr std::array<std::string_view, 1> hints{
+    static constexpr std::array<std::string_view, 2> hints{
         "1粮路 · 2矿路 · 3知识路 · Enter连站 · X速度",
+        "人口括号=相对无干预基线差",
     };
     hud.mode = Mode::Living;
     hud.title = {};
